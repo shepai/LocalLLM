@@ -1,7 +1,7 @@
 # SHEP (ponder)
 
 SHEP is a local research assistant that thinks things through, running entirely on
-[Ollama](https://ollama.com). It's the latest in Dexter Shepherd's line of SHEP chatbots
+[Ollama](https://ollama.com). 
 (Arduino SHEP V1.0 in 2016, through the self-learning V0.0.9 in 2020, to this).
 
 It decides whether a question needs research, plans searches, reads pages, has several "voices"
