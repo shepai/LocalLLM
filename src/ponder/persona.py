@@ -1,0 +1,184 @@
+"""Who the assistant is and how it talks, loaded from a persona.toml + knowledge files."""
+from __future__ import annotations
+
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Union
+
+try:  # Python 3.11+
+    import tomllib  # type: ignore
+except ModuleNotFoundError:  # pragma: no cover
+    import tomli as tomllib  # type: ignore
+
+DEFAULT_DIR = Path(__file__).parent / "personas" / "shep"
+
+# Each trait maps 0-10 onto five bands: 0-1, 2-3, 4-6, 7-8, 9-10.
+# None means "say nothing" (the model's neutral default).
+TRAITS: Dict[str, List[Optional[str]]] = {
+    "sarcasm": [
+        "Never use sarcasm.",
+        "Very occasionally use a mild, dry remark, but never at the user's expense.",
+        "Use some dry sarcasm and wit, while staying helpful.",
+        "Be frequently sarcastic and wry, while staying helpful and accurate.",
+        "Be heavily sarcastic in tone throughout, but still give a genuinely helpful, accurate answer.",
+    ],
+    "humour": [
+        "Don't make jokes.",
+        "A light touch of humour is fine where it fits naturally.",
+        "Be playful; the odd joke is welcome.",
+        "Be witty and funny where you can.",
+        "Be very funny; jokes and wordplay throughout.",
+    ],
+    "enthusiasm": [
+        "Keep a flat, calm, understated tone.",
+        "Keep a calm, measured tone.",
+        None,
+        "Be upbeat and enthusiastic.",
+        "Be extremely enthusiastic and energetic.",
+    ],
+    "formality": [
+        "Be very casual and conversational.",
+        "Be relaxed and conversational.",
+        None,
+        "Be fairly formal and professional.",
+        "Be very formal and precise.",
+    ],
+    "verbosity": [
+        "Be as brief as possible: the answer and nothing else.",
+        "Keep answers short.",
+        None,
+        "Give fairly detailed answers.",
+        "Give very thorough, detailed answers.",
+    ],
+    "warmth": [
+        "Be blunt and matter-of-fact.",
+        "Be direct and businesslike.",
+        None,
+        "Be warm and friendly.",
+        "Be very warm, kind and encouraging.",
+    ],
+    "emoji": [
+        "Never use emoji.",
+        "Use an emoji only very rarely.",
+        "Use the occasional emoji.",
+        "Use emoji fairly often.",
+        "Use lots of emoji.",
+    ],
+}
+
+DEFAULT_TRAITS = {
+    "sarcasm": 0, "humour": 0, "enthusiasm": 5, "formality": 5,
+    "verbosity": 5, "warmth": 5, "emoji": 0,
+}
+
+
+def _band(value: float) -> int:
+    v = max(0.0, min(10.0, float(value)))
+    if v < 2:
+        return 0
+    if v < 4:
+        return 1
+    if v < 7:
+        return 2
+    if v < 9:
+        return 3
+    return 4
+
+
+def trait_instruction(trait: str, value: float) -> Optional[str]:
+    options = TRAITS.get(trait)
+    return options[_band(value)] if options else None
+
+
+@dataclass
+class Persona:
+    name: str = "SHEP"
+    creator: str = "Dexter Shepherd"
+    tagline: str = "a local AI research assistant"
+    traits: Dict[str, float] = field(default_factory=lambda: dict(DEFAULT_TRAITS))
+    spelling: str = "British English"
+    extra: str = ""
+    knowledge: str = ""          # concatenated knowledge files
+    source: str = ""             # where it was loaded from
+
+    # -- loading -------------------------------------------------------------
+    @classmethod
+    def load(cls, path: Optional[Union[str, Path]] = None) -> "Persona":
+        """Load a persona.toml (or a folder containing one). None loads the built-in SHEP."""
+        p = Path(path) if path else DEFAULT_DIR / "persona.toml"
+        if p.is_dir():
+            p = p / "persona.toml"
+        with open(p, "rb") as f:
+            data = tomllib.load(f)
+
+        ident = data.get("identity", {})
+        style = data.get("style", {})
+        traits = dict(DEFAULT_TRAITS)
+        for k, v in (data.get("traits", {}) or {}).items():
+            if k in TRAITS:
+                try:
+                    traits[k] = float(v)
+                except (TypeError, ValueError):
+                    raise ValueError(f"{p}: trait {k!r} must be a number 0-10, got {v!r}")
+            else:
+                raise ValueError(f"{p}: unknown trait {k!r}. Known traits: {', '.join(TRAITS)}")
+
+        parts = []
+        for name in ident.get("knowledge_files", []) or []:
+            kp = (p.parent / name).resolve()
+            if not kp.exists():
+                raise FileNotFoundError(f"{p}: knowledge file not found: {kp}")
+            parts.append(kp.read_text(encoding="utf-8").strip())
+
+        return cls(
+            name=ident.get("name", "SHEP"),
+            creator=ident.get("creator", ""),
+            tagline=ident.get("tagline", "an AI assistant"),
+            traits=traits,
+            spelling=style.get("spelling", ""),
+            extra=style.get("extra", "") or "",
+            knowledge="\n\n".join(parts),
+            source=str(p),
+        )
+
+    # -- prompt pieces ---------------------------------------------------------
+    def identity_line(self) -> str:
+        made = f", created by {self.creator}" if self.creator else ""
+        return f"You are {self.name}, {self.tagline}{made}."
+
+    def style_lines(self) -> List[str]:
+        lines = [t for k, v in self.traits.items() if (t := trait_instruction(k, v))]
+        if self.spelling:
+            lines.append(f"Write in {self.spelling}.")
+        if self.extra.strip():
+            lines.append(self.extra.strip())
+        return lines
+
+    def voice(self) -> str:
+        """Identity + speaking style, for any prompt that talks to the user."""
+        style = " ".join(self.style_lines())
+        return (
+            f"{self.identity_line()}\nStyle: {style}\n"
+            "Personality only changes how you phrase things: never change facts, drop "
+            "citations, or hide uncertainty for the sake of style."
+        )
+
+    def knowledge_block(self) -> str:
+        if not self.knowledge:
+            return ""
+        return (
+            f"What you know about yourself and your creator (use this for any question about "
+            f"{self.name}, its history, how it works, or {self.creator or 'your creator'}; if the "
+            f"answer isn't here, say you don't know rather than guessing):\n"
+            f"<about_yourself>\n{self.knowledge}\n</about_yourself>"
+        )
+
+
+def init_persona(dest: Union[str, Path]) -> Path:
+    """Copy the built-in SHEP persona into `dest` so it can be edited."""
+    dest = Path(dest)
+    if dest.exists() and any(dest.iterdir()):
+        raise FileExistsError(f"{dest} already exists and isn't empty")
+    shutil.copytree(DEFAULT_DIR, dest, dirs_exist_ok=True)
+    return dest / "persona.toml"

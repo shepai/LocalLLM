@@ -1,0 +1,157 @@
+"""Discord bot: @mention it in a channel (or DM it) and it replies.
+
+Setup (once):
+  1. https://discord.com/developers/applications -> New Application -> Bot -> Reset Token (copy it).
+  2. On the same Bot page, turn on "Message Content Intent".
+  3. OAuth2 -> URL Generator: scopes "bot"; permissions "Send Messages", "Read Message History",
+     "View Channels". Open the URL and add the bot to your server.
+  4. export DISCORD_TOKEN=...   then   ponder discord
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import sys
+from collections import deque
+from typing import Deque, Dict, List, Optional
+
+from .agent import Message, Result
+from .service import Assistant
+
+DISCORD_LIMIT = 2000
+
+
+def strip_mentions(content: str, bot_id: int) -> str:
+    """Remove the bot's own mention(s) from a message."""
+    return re.sub(rf"<@!?{bot_id}>", "", content).strip()
+
+
+def format_answer(result: Result) -> str:
+    """Answer plus a compact source list. <url> stops Discord making a preview card per link."""
+    text = result.answer.strip()
+    if result.sources:
+        lines = [f"[{s.number}] {s.title[:80] + ' — ' if s.title else ''}<{s.url}>" for s in result.sources]
+        text += "\n\n**Sources**\n" + "\n".join(lines)
+    return text
+
+
+def split_message(text: str, limit: int = 1900) -> List[str]:
+    """Split text into Discord-sized pieces, preferring paragraph, then line, then word breaks,
+    and keeping ``` code fences balanced across pieces."""
+    chunks: List[str] = []
+    rest = text.strip()
+    in_code = False
+    while rest:
+        prefix = "```\n" if in_code else ""
+        room = limit - len(prefix) - 4  # leave space to close a fence
+        if len(rest) <= room:
+            piece, rest = rest, ""
+        else:
+            cut = -1
+            for sep in ("\n\n", "\n", " "):
+                cut = rest.rfind(sep, int(room * 0.5), room)
+                if cut != -1:
+                    break
+            if cut == -1:
+                cut = room
+            piece, rest = rest[:cut], rest[cut:].lstrip("\n ")
+        piece = prefix + piece
+        if piece.count("```") % 2 == 1:  # fence left open in this piece
+            piece += "\n```"
+            in_code = True
+        else:
+            in_code = False
+        chunks.append(piece)
+    return chunks or [""]
+
+
+def run_bot(
+    assistant: Assistant,
+    token: str,
+    *,
+    history_messages: int = 6,
+    respond_in_dms: bool = True,
+    allowed_channels: Optional[List[int]] = None,
+) -> None:
+    try:
+        import discord  # type: ignore
+    except ImportError:
+        sys.exit("The Discord bot needs discord.py:  pip install \"ponder-llm[discord]\"")
+
+    intents = discord.Intents.default()
+    intents.message_content = True
+    # Never let an answer ping @everyone, roles or users, whatever text ends up in it.
+    client = discord.Client(intents=intents, allowed_mentions=discord.AllowedMentions.none())
+    histories: Dict[int, Deque[Message]] = {}
+    name = assistant.persona.name
+
+    @client.event
+    async def on_ready() -> None:
+        print(f"{name} is online on Discord as {client.user} — @mention it to ask something.",
+              file=sys.stderr)
+
+    @client.event
+    async def on_message(message: "discord.Message") -> None:
+        if message.author.bot or client.user is None:
+            return
+        is_dm = isinstance(message.channel, discord.DMChannel)
+        if is_dm and not respond_in_dms:
+            return
+        if not is_dm and client.user not in message.mentions:
+            return
+        if allowed_channels and not is_dm and message.channel.id not in allowed_channels:
+            return
+
+        question = strip_mentions(message.content, client.user.id)
+        if not question:
+            await message.reply(f"Hi, I'm {name}. Ask me something!", mention_author=False)
+            return
+
+        status = await message.reply("Thinking…", mention_author=False)
+        loop = asyncio.get_running_loop()
+        latest = {"text": "Thinking…", "dirty": False}
+
+        def set_status(text: str) -> None:
+            def apply() -> None:
+                latest["text"] = text[:300]
+                latest["dirty"] = True
+            loop.call_soon_threadsafe(apply)
+
+        def on_event(stage: str, msg: str, _data: dict) -> None:
+            set_status(f"Thinking… *{stage}: {msg}*")
+
+        def on_queue(position: int) -> None:
+            set_status(f"Queued behind {position} other question{'s' if position > 1 else ''}…")
+
+        async def update_status() -> None:
+            while True:  # edit at most every 3 s to stay well inside Discord's rate limits
+                await asyncio.sleep(3)
+                if latest["dirty"]:
+                    latest["dirty"] = False
+                    try:
+                        await status.edit(content=latest["text"])
+                    except discord.HTTPException:
+                        pass
+
+        updater = asyncio.create_task(update_status())
+        key = message.channel.id
+        history = list(histories.get(key, []))
+        try:
+            async with message.channel.typing():
+                result = await asyncio.to_thread(assistant.ask, question, history, on_event, on_queue)
+        except Exception as e:
+            updater.cancel()
+            await status.edit(content=f"Sorry, something went wrong: {e}"[:DISCORD_LIMIT])
+            return
+        updater.cancel()
+
+        chunks = split_message(format_answer(result))
+        await status.edit(content=chunks[0])
+        for chunk in chunks[1:]:
+            await message.channel.send(chunk)
+
+        h = histories.setdefault(key, deque(maxlen=history_messages))
+        h.append({"role": "user", "content": f"{message.author.display_name}: {question}"})
+        h.append({"role": "assistant", "content": result.answer})
+
+    client.run(token)
