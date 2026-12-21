@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -47,6 +48,13 @@ class Result:
     drafts: List[Draft] = field(default_factory=list)
     review: Dict[str, Any] = field(default_factory=dict)
     trace: Optional[Trace] = None
+    effort: str = ""
+    elapsed: float = 0.0          # seconds
+
+    def timing(self) -> str:
+        m, s = divmod(int(round(self.elapsed)), 60)
+        took = f"{m}m {s:02d}s" if m else f"{s}s"
+        return f"{self.effort} effort · {took}" if self.effort else took
 
     def format(self) -> str:
         """Answer followed by a numbered source list."""
@@ -68,6 +76,8 @@ class Result:
             "rounds": self.rounds,
             "sources": [{"number": s.number, "title": s.title, "url": s.url} for s in self.sources],
             "review": self.review,
+            "effort": self.effort,
+            "elapsed": round(self.elapsed, 1),
         }
 
 
@@ -337,7 +347,7 @@ class Researcher:
             text = self._ask(
                 "draft", model, P.DRAFT_SYSTEM.format(role=role, today=self._today()),
                 f"Question: {question}\n\nResearch notes:\n{notes_text}",
-                temperature=spec.temperature, think=c.think,
+                temperature=spec.temperature, think=c.thinks("draft"),
             )
             drafts.append(Draft(spec.role, model, text))
             self.trace.log("draft", f"{spec.role} ({model}) drafted {len(text)} chars")
@@ -349,7 +359,7 @@ class Researcher:
         report = self._ask_json(
             "judge", c.model_for("judge"), P.JUDGE_SYSTEM,
             f"Question: {question}\n\nResearch notes:\n{notes_text}\n\nDrafts:\n{drafts_text}",
-            P.JUDGE_SCHEMA, temperature=0.2, think=c.think,
+            P.JUDGE_SCHEMA, temperature=0.2, think=c.thinks("judge"),
         )
         report.setdefault("missing", [])
         report.setdefault("solved", False)
@@ -364,15 +374,18 @@ class Researcher:
     def write(self, question: str, notes_text: str, drafts: List[Draft], review: Dict[str, Any],
               history: Optional[List[Message]] = None) -> str:
         c = self.config
-        drafts_text = "\n\n".join(f"<draft — {d.role}>\n{d.text}\n</draft>" for d in drafts)
         convo = (f"Earlier conversation (for context and tone):\n"
                  f"{render_history(history, self.persona.name)}\n\n") if history else ""
+        user = f"{convo}Question: {question}\n\nResearch notes:\n{notes_text}"
+        if drafts:
+            drafts_text = "\n\n".join(f"<draft — {d.role}>\n{d.text}\n</draft>" for d in drafts)
+            user += f"\n\nDrafts:\n{drafts_text}"
+        if review:
+            user += f"\n\nReview:\n{json.dumps(review, indent=2)}"
         return self._ask(
             "write", c.model_for("writer"),
             P.WRITE_SYSTEM.format(voice=self.persona.voice(), today=self._today()),
-            f"{convo}Question: {question}\n\nResearch notes:\n{notes_text}\n\nDrafts:\n{drafts_text}\n\n"
-            f"Review:\n{json.dumps(review, indent=2)}",
-            temperature=0.3, think=c.think,
+            user, temperature=0.3, think=c.thinks("write"),
         )
 
     def answer_directly(self, message: str, history: Optional[List[Message]] = None) -> str:
@@ -380,7 +393,7 @@ class Researcher:
         system = P.DIRECT_SYSTEM.format(voice=self.persona.voice(), today=self._today(),
                                         knowledge=self.persona.knowledge_block())
         return self._ask("direct", c.model_for("writer"), system, message,
-                         temperature=0.5, think=c.think, history=history)
+                         temperature=0.5, think=c.thinks("direct"), history=history)
 
     # ----- main entry ------------------------------------------------------------
     def run(self, question: str, history: Optional[List[Message]] = None) -> Result:
@@ -388,14 +401,17 @@ class Researcher:
         self.trace = Trace(self.on_event)
         self.pad = Scratchpad()
         c = self.config
+        start = time.monotonic()
         history = clean_history(history, c.history_messages, c.history_chars)
         original = question
+        self.trace.log("effort", c.describe())
 
         mode, question = self.route(question, history)
         if mode == "direct":
             answer = self.answer_directly(original, history)
-            self.trace.log("done", "answered directly")
-            return Result(original, answer, "direct", trace=self.trace)
+            elapsed = time.monotonic() - start
+            self.trace.log("done", f"answered directly in {elapsed:.0f}s")
+            return Result(original, answer, "direct", trace=self.trace, effort=c.effort, elapsed=elapsed)
 
         pairs = self.plan(question)
         drafts: List[Draft] = []
@@ -405,6 +421,9 @@ class Researcher:
             self.trace.log("round", f"round {rounds}/{c.max_rounds}")
             new = self.gather(question, pairs, rounds)
             self.trace.log("gather", f"{len(new)} new notes ({len(self.pad.notes)} total)")
+
+            if not (c.use_judge and c.drafters):
+                break  # nothing to check the notes against: go straight to the answer
 
             notes_text = render_notes(self._notes_for_prompt(question))
             drafts = self.draft(question, notes_text)
@@ -423,11 +442,14 @@ class Researcher:
         notes_text = render_notes(self._notes_for_prompt(question))
         raw = self.write(question, notes_text, drafts, review, history)
         answer, sources = renumber_citations(raw, self.pad.notes)
-        self.trace.log("done", f"finished after {rounds} round(s), {len(sources)} sources cited")
+        elapsed = time.monotonic() - start
+        self.trace.log("done", f"finished after {rounds} round(s) in {elapsed:.0f}s, "
+                               f"{len(sources)} sources cited")
         return Result(original, answer, "research", sources, rounds, list(self.pad.notes),
-                      drafts, review, self.trace)
+                      drafts, review, self.trace, c.effort, elapsed)
 
 
-def ask(question: str, history: Optional[List[Message]] = None, **config_kwargs: Any) -> Result:
-    """One-liner: ponder.ask("...", model="qwen3:14b")."""
-    return Researcher(Config(**config_kwargs)).run(question, history)
+def ask(question: str, history: Optional[List[Message]] = None, effort: str = "medium",
+        **config_kwargs: Any) -> Result:
+    """One-liner: ponder.ask("...", effort="low", model="qwen3:14b")."""
+    return Researcher(Config.from_effort(effort, **config_kwargs)).run(question, history)

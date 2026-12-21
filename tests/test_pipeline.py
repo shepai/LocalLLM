@@ -84,7 +84,7 @@ def make(cfg=None, **kw):
 
 
 def test_full_loop_two_rounds():
-    r, llm, search, events = make(solve_on_round=2)
+    r, llm, search, events = make(Config.from_effort("high"), solve_on_round=2)
     res = r.run("What are widgets?")
     assert res.mode == "research"
     assert res.rounds == 2

@@ -5,7 +5,8 @@
 API
     GET  /                 the chat page
     GET  /api/info         {"name", "creator", "model", "auth"}
-    POST /api/ask          {"question": "...", "history": [{"role", "content"}, ...]}
+    POST /api/ask          {"question": "...", "history": [{"role", "content"}, ...],
+                            "effort": "low" | "medium" | "high" | "extra"   (optional)}
                            -> streamed newline-delimited JSON:
                               {"type": "queued", "position": n}
                               {"type": "progress", "stage": "...", "message": "..."}   (many)
@@ -23,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from .config import EFFORTS
 from .llm import LLMError
 from .service import Assistant
 
@@ -74,6 +76,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "creator": a.persona.creator,
                 "model": a.config.model,
                 "auth": bool(self.server.token),
+                "effort": a.config.effort,
+                "efforts": list(EFFORTS),
             })
         elif path == "/api/health":
             self._send_json(200, {"ok": True, "waiting": self.server.assistant.waiting})
@@ -96,6 +100,7 @@ class _Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             question = str(data.get("question", "")).strip()
             history = data.get("history") or []
+            effort = data.get("effort") or None
             if not isinstance(history, list):
                 raise ValueError
         except (ValueError, AttributeError):
@@ -104,6 +109,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(400, {"error": "empty question"})
         if len(question) > MAX_QUESTION:
             return self._send_json(400, {"error": f"question too long (max {MAX_QUESTION} chars)"})
+        if effort is not None and effort not in EFFORTS:
+            return self._send_json(400, {"error": f"effort must be one of {', '.join(EFFORTS)}"})
 
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
@@ -129,6 +136,7 @@ class _Handler(BaseHTTPRequestHandler):
                 history,
                 on_event=lambda stage, msg, _d: emit({"type": "progress", "stage": stage, "message": msg}),
                 on_queue=lambda pos: emit({"type": "queued", "position": pos}),
+                effort=effort,
             )
             emit({"type": "result", **result.to_dict()})
         except LLMError as e:

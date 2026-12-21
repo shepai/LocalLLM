@@ -81,6 +81,10 @@
     border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; max-height: 200px;
   }
   textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  select {
+    font: inherit; font-size: 14px; color: var(--text); background: var(--bg);
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px 6px;
+  }
   #tokenbar { display: none; max-width: 820px; margin: 0 auto; padding: 10px 18px 0; gap: 8px; }
   #tokenbar input {
     flex: 1; font: inherit; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line);
@@ -115,6 +119,12 @@
   </div>
   <form id="form">
     <textarea id="q" rows="1" placeholder="Message SHEP…" autofocus></textarea>
+    <select id="effort" title="Effort: how long SHEP spends researching and checking" aria-label="Effort">
+      <option value="low">Low</option>
+      <option value="medium" selected>Medium</option>
+      <option value="high">High</option>
+      <option value="extra">Extra</option>
+    </select>
     <button class="primary" id="send" type="submit">Send</button>
   </form>
 </footer>
@@ -200,8 +210,11 @@
     q.placeholder = `Message ${botName}…`;
     $("sub").textContent = `${info.model}${info.creator ? " · by " + info.creator : ""}`;
     if (info.auth && !store.get("ponder-token")) $("tokenbar").style.display = "flex";
+    const saved = store.get("ponder-effort");
+    $("effort").value = (info.efforts || []).includes(saved) ? saved : (info.effort || "medium");
   }).catch(() => { $("sub").textContent = "can't reach the server"; });
 
+  $("effort").onchange = () => store.set("ponder-effort", $("effort").value);
   $("savetoken").onclick = () => {
     store.set("ponder-token", $("token").value.trim());
     $("tokenbar").style.display = "none";
@@ -234,7 +247,7 @@
 
     try {
       const resp = await fetch("api/ask", {
-        method: "POST", headers, body: JSON.stringify({ question, history: history.slice(-6) }),
+        method: "POST", headers, body: JSON.stringify({ question, history: history.slice(-6), effort: $("effort").value }),
       });
       if (resp.status === 401) {
         $("tokenbar").style.display = "flex";
@@ -275,6 +288,9 @@
               ).join("") + "</ol>";
               b.appendChild(src);
             }
+            const secs = Math.round(ev.elapsed || 0);
+            const took = secs >= 60 ? `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, "0")}s` : `${secs}s`;
+            steps.querySelector("summary").textContent = `How I worked this out · ${ev.effort} effort · ${took}`;
             if (stepList.children.length) b.appendChild(steps);
             history.push({ role: "user", content: question }, { role: "assistant", content: ev.answer });
           } else if (ev.type === "error") {

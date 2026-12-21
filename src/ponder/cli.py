@@ -16,7 +16,7 @@ import sys
 from typing import List, Optional
 
 from . import __version__
-from .config import Config, DrafterSpec
+from .config import DEFAULT_EFFORT, EFFORTS, Config, DrafterSpec
 from .llm import LLMError, OllamaClient
 
 SUBCOMMANDS = ("serve", "discord", "persona")
@@ -25,13 +25,17 @@ SUBCOMMANDS = ("serve", "discord", "persona")
 # --- shared options -------------------------------------------------------------
 def _add_model_options(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("models and research")
+    g.add_argument("-e", "--effort", choices=EFFORTS, default=os.environ.get("PONDER_EFFORT", DEFAULT_EFFORT),
+                   help="how much time to spend: low (fast, one pass) · medium (default) · "
+                        "high (full cross-checking) · extra (wider and deeper). Or set PONDER_EFFORT")
     g.add_argument("-m", "--model", default=Config.model, help="main model (default %(default)s)")
     g.add_argument("--fast-model", help="model for routing/planning/distilling")
     g.add_argument("--judge-model", help="model for cross-checking drafts")
     g.add_argument("--writer-model", help="model for the final answer")
     g.add_argument("--embed-model", help="embedding model for ranking, e.g. nomic-embed-text")
     g.add_argument("--drafters", help="comma list of role[:model], e.g. analyst,sceptic:gemma3:12b,synthesiser")
-    g.add_argument("-r", "--rounds", type=int, default=Config.max_rounds, help="max research rounds")
+    g.add_argument("-r", "--rounds", type=int, help="max research rounds (overrides the effort level)")
+    g.add_argument("--pages", type=int, help="pages read per round (overrides the effort level)")
     g.add_argument("--search", choices=["duckduckgo", "searxng"], default=Config.search_backend)
     g.add_argument("--searxng-url", default=Config.searxng_url)
     g.add_argument("--ollama-url", default=Config.ollama_url)
@@ -45,13 +49,12 @@ def _add_model_options(p: argparse.ArgumentParser) -> None:
 
 
 def _config_from(args: argparse.Namespace) -> Config:
-    cfg = Config(
+    kwargs = dict(
         model=args.model,
         fast_model=args.fast_model,
         judge_model=args.judge_model,
         writer_model=args.writer_model,
         embed_model=args.embed_model,
-        max_rounds=max(1, args.rounds),
         search_backend=args.search,
         searxng_url=args.searxng_url,
         ollama_url=args.ollama_url,
@@ -60,9 +63,14 @@ def _config_from(args: argparse.Namespace) -> Config:
         persona_path=args.persona,
         force_mode="research" if args.research else "direct" if args.direct else None,
     )
+    # Only settings you actually typed override the effort preset.
+    if args.rounds is not None:
+        kwargs["max_rounds"] = max(1, args.rounds)
+    if args.pages is not None:
+        kwargs["pages_per_round"] = max(1, args.pages)
     if args.drafters:
-        cfg.drafters = _parse_drafters(args.drafters)
-    return cfg
+        kwargs["drafters"] = _parse_drafters(args.drafters)
+    return Config.from_effort(args.effort, **kwargs)
 
 
 def _parse_drafters(spec: str) -> List[DrafterSpec]:
@@ -87,7 +95,7 @@ def _ask_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ponder",
         description="Local research assistant on Ollama. Subcommands: serve, discord, persona.",
-        epilog='examples:  ponder "why is the sky blue?"   ponder serve   ponder discord',
+        epilog='examples:  ponder "why is the sky blue?"   ponder -e low "quick question"   ponder serve',
     )
     p.add_argument("question", nargs="*", help="the question")
     _add_model_options(p)
@@ -121,6 +129,7 @@ def _check(cfg: Config) -> int:
             print(f"  missing  {name}   →  ollama pull {name}")
     persona = _load_persona(cfg)
     print(f"  persona  {persona.name} ({persona.source})")
+    print(f"  effort   {cfg.describe()}")
     print("Ollama is running." if ok else "Pull the missing models, then try again.")
     return 0 if ok else 1
 
@@ -158,6 +167,8 @@ def _cmd_ask(argv: List[str]) -> int:
 
     print()
     print(result.format())
+    if not args.quiet:
+        print(f"\n({result.timing()})", file=sys.stderr)
     return 0
 
 

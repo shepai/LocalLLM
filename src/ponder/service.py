@@ -49,8 +49,13 @@ class Assistant:
         history: Optional[List[Message]] = None,
         on_event: Optional[EventHandler] = None,
         on_queue: Optional[Callable[[int], None]] = None,
+        effort: Optional[str] = None,
     ) -> Result:
-        """Run one question, waiting for a free slot first if needed."""
+        """Run one question, waiting for a free slot first if needed.
+        `effort` ("low" ... "extra") overrides the default effort for this question only."""
+        config = self.config
+        if effort and effort != config.effort:
+            config = config.with_effort(effort)  # raises ValueError for an unknown level
         if not self._slots.acquire(blocking=False):
             with self._lock:
                 self._waiting += 1
@@ -64,7 +69,7 @@ class Assistant:
                     self._waiting -= 1
         try:
             researcher = Researcher(
-                self.config, llm=self.llm, search=self.search, fetcher=self.fetcher,
+                config, llm=self.llm, search=self.search, fetcher=self.fetcher,
                 persona=self.persona, on_event=on_event,
             )
             return researcher.run(question, history)

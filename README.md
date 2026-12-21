@@ -1,7 +1,7 @@
 # SHEP (ponder)
 
 SHEP is a local research assistant that thinks things through, running entirely on
-[Ollama](https://ollama.com). 
+[Ollama](https://ollama.com). It's the latest in Dexter Shepherd's line of SHEP chatbots
 (Arduino SHEP V1.0 in 2016, through the self-learning V0.0.9 in 2020, to this).
 
 It decides whether a question needs research, plans searches, reads pages, has several "voices"
@@ -44,6 +44,31 @@ shep --check                     # Ollama running? models pulled? persona loaded
 
 `shep` and `ponder` are the same command.
 
+## Effort: speed vs. thoroughness
+
+Every way of using SHEP takes an effort level that sets how much work each stage does:
+
+| effort | rounds | pages / round | drafts + judge | model "thinking" | good for |
+|---|---|---|---|---|---|
+| `low` | 1 | 3 | none: answers straight from the notes | off | quick lookups |
+| `medium` *(default)* | up to 2 | 4 | 2 drafters + judge | final answer only | most questions |
+| `high` | up to 3 | 6 | 3 drafters + judge | every stage | things worth checking properly |
+| `extra` | up to 5 | 10 | 3 drafters + judge | every stage | deep research |
+
+```bash
+shep -e low "who won the 2026 world cup?"
+shep --effort extra "compare every open-source vision-based tactile sensor"
+shep -e high --rounds 2 "..."      # flags you set yourself beat the preset
+export PONDER_EFFORT=low           # change the default for every command
+```
+
+- **Web page:** pick the level from the dropdown next to Send (it remembers your choice).
+- **Discord:** start the message with `!low`, `!medium`, `!high` or `!extra`, e.g. `@SHEP !low what's a TacTip?`.
+- **Python:** `Config.from_effort("low", model="qwen3:8b")`, or `ponder.ask("...", effort="high")`.
+
+Each answer reports its effort level and how long it took, so you can compare. For more speed at any
+level, set a smaller `--fast-model` (e.g. `qwen3:4b`). It does the many small page-reading calls.
+
 ## 1. Terminal
 
 ```bash
@@ -72,7 +97,8 @@ Keep `PONDER_TOKEN` set either way.
 API, if you want to build your own front end:
 
 ```
-POST /api/ask   {"question": "...", "history": [{"role": "user"|"assistant", "content": "..."}]}
+POST /api/ask   {"question": "...", "history": [{"role": "user"|"assistant", "content": "..."}],
+                 "effort": "low"|"medium"|"high"|"extra"}
                 Authorization: Bearer <token>
 → newline-delimited JSON: {"type":"queued"} … {"type":"progress",...} … {"type":"result","answer","sources",...}
 GET  /api/info  → {"name","creator","model","auth"}
@@ -106,7 +132,7 @@ They each queue on their own, so the GPU may run two questions at once in that c
 ```python
 from ponder import Researcher, Config, Persona
 
-r = Researcher(Config(model="qwen3:14b", fast_model="qwen3:8b"))
+r = Researcher(Config.from_effort("medium", model="qwen3:14b", fast_model="qwen3:8b"))
 result = r.run("How do vision-based tactile sensors compare with capacitive skins?")
 print(result.format())                      # answer + numbered sources
 
@@ -155,12 +181,14 @@ than guess when something isn't in them.
 
 | Setting | Default | Notes |
 |---|---|---|
+| `effort` | `medium` | Sets the (effort) settings below; anything you set yourself wins |
 | `model` | `qwen3:14b` | Used for every stage without an override |
 | `fast_model` | = model | Route, plan, distil. A smaller model speeds things up a lot |
-| `drafters` | analyst, sceptic, synthesiser | Give each its own `model` to mix model families |
-| `think` | `True` | Ollama's `think` flag for draft, judge and write; ignored for non-thinking models |
+| `drafters` | (effort) | Give each its own `model` to mix model families |
+| `use_judge` | (effort) | Cross-check drafts and loop on what's missing |
+| `think` / `think_stages` | `True` / (effort) | Master switch / which stages think; `--no-think` turns it all off |
 | `num_ctx` | 16384 | Ollama's default context is small; this matters a lot |
-| `max_rounds` | 3 | Hard stop on the research loop |
+| `max_rounds`, `pages_per_round` | (effort) | `--rounds`, `--pages` |
 | `persona_path` | built-in SHEP | `--persona` / `PONDER_PERSONA` |
 | `history_messages` | 6 | Earlier messages used for follow-ups |
 | `search_backend` | `duckduckgo` | Or `searxng` (self-hosted; enable `json` in its `formats`) |

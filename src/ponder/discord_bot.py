@@ -6,6 +6,9 @@ Setup (once):
   3. OAuth2 -> URL Generator: scopes "bot"; permissions "Send Messages", "Read Message History",
      "View Channels". Open the URL and add the bot to your server.
   4. export DISCORD_TOKEN=...   then   ponder discord
+
+Per message effort: start the question with !low, !medium, !high or !extra, e.g.
+  @SHEP !extra compare every open-source tactile sensor released this year
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ from collections import deque
 from typing import Deque, Dict, List, Optional
 
 from .agent import Message, Result
+from .config import EFFORTS
 from .service import Assistant
 
 DISCORD_LIMIT = 2000
@@ -26,13 +30,21 @@ def strip_mentions(content: str, bot_id: int) -> str:
     return re.sub(rf"<@!?{bot_id}>", "", content).strip()
 
 
+def parse_effort(text: str):
+    """'!low what is x' -> ('low', 'what is x'). No prefix -> (None, text)."""
+    m = re.match(r"^!(\w+)\s*", text)
+    if m and m.group(1).lower() in EFFORTS:
+        return m.group(1).lower(), text[m.end():].strip()
+    return None, text
+
+
 def format_answer(result: Result) -> str:
     """Answer plus a compact source list. <url> stops Discord making a preview card per link."""
     text = result.answer.strip()
     if result.sources:
         lines = [f"[{s.number}] {s.title[:80] + ' — ' if s.title else ''}<{s.url}>" for s in result.sources]
         text += "\n\n**Sources**\n" + "\n".join(lines)
-    return text
+    return text + f"\n-# {result.timing()}"
 
 
 def split_message(text: str, limit: int = 1900) -> List[str]:
@@ -103,6 +115,7 @@ def run_bot(
             return
 
         question = strip_mentions(message.content, client.user.id)
+        effort, question = parse_effort(question)
         if not question:
             await message.reply(f"Hi, I'm {name}. Ask me something!", mention_author=False)
             return
@@ -138,7 +151,7 @@ def run_bot(
         history = list(histories.get(key, []))
         try:
             async with message.channel.typing():
-                result = await asyncio.to_thread(assistant.ask, question, history, on_event, on_queue)
+                result = await asyncio.to_thread(assistant.ask, question, history, on_event, on_queue, effort)
         except Exception as e:
             updater.cancel()
             await status.edit(content=f"Sorry, something went wrong: {e}"[:DISCORD_LIMIT])

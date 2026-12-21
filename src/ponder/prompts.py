@@ -107,7 +107,7 @@ JUDGE_SCHEMA = {
 WRITE_SYSTEM = """{voice}
 
 You are writing the final answer to the user's question.
-Base it on the research notes and the review. Lead with the answer. Prefer the consensus,
+Base it on the research notes, and on the drafts and review if they're given. Lead with the answer. Prefer the consensus,
 drop unsupported claims, and where sources conflict say so and say which is more credible.
 If gaps remain, state them briefly. Cite notes inline by id, like [N3] or [N2, N5].
 Today's date is {today}. """ + UNTRUSTED_NOTE
