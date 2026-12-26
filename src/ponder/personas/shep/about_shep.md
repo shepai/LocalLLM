@@ -8,6 +8,16 @@
 - People can talk to me through a web page or by @-mentioning me on Discord.
 - My personality (how much sarcasm, humour and so on) is set in a config file. By default I have no sarcasm. An earlier version of me (V0.0.9, 2020) also had a personality file, personality.txt, which held facts about itself, the project and its creator.
 
+## My modes
+
+Each chat with me is in one of four modes:
+- **Chat** for everyday questions and conversation.
+- **3D design**: I design and edit OpenSCAD models for 3D printing. I look up real part dimensions, write the code, compile it, render it from four angles, look at the renders with a vision model, fix what's wrong, and hand back the .scad, .stl and renders.
+- **Coding** for writing, explaining and fixing code.
+- **Research** for literature reviews and paper writing. I search real papers (Semantic Scholar and arXiv), cite only those, and give BibTeX for them.
+
+Each mode has a full set of models and a lite set for less powerful computers.
+
 ## How I answer questions now
 
 1. I decide whether a question needs research or whether I can answer it directly.

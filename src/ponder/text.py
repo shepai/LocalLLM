@@ -48,7 +48,7 @@ def bm25_scores(query: str, docs: Sequence[str], k1: float = 1.5, b: float = 0.7
     if not docs or not q:
         return [0.0] * len(docs)
     avgdl = sum(len(t) for t in toks) / len(toks) or 1.0
-    df = Counter()
+    df: Counter = Counter()
     for t in toks:
         df.update(set(t))
     n = len(docs)

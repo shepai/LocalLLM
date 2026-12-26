@@ -4,8 +4,8 @@ from __future__ import annotations
 import json
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
-from typing import List, Protocol
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Protocol
 
 
 @dataclass
@@ -13,6 +13,8 @@ class SearchResult:
     title: str
     url: str
     snippet: str = ""
+    content: str = ""                          # full text, if known (papers: the abstract)
+    meta: Dict[str, Any] = field(default_factory=dict)   # e.g. paper authors/year/DOI
 
 
 class SearchBackend(Protocol):

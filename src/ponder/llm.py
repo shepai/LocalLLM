@@ -107,6 +107,27 @@ class OllamaClient:
         msg = data.get("message", {})
         return ChatResponse(content=msg.get("content", ""), thinking=msg.get("thinking", "") or "")
 
+    def pull(self, model: str, on_progress: Optional[Any] = None) -> None:
+        """Download a model, calling on_progress(status, completed_bytes, total_bytes)."""
+        req = urllib.request.Request(
+            self.base_url + "/api/pull", data=json.dumps({"model": model, "stream": True}).encode(),
+            method="POST", headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=None) as resp:
+                for line in resp:
+                    if not line.strip():
+                        continue
+                    msg = json.loads(line)
+                    if msg.get("error"):
+                        raise LLMError(f"pulling {model}: {msg['error']}")
+                    if on_progress:
+                        on_progress(msg.get("status", ""), msg.get("completed") or 0, msg.get("total") or 0)
+        except urllib.error.HTTPError as e:
+            raise LLMError(f"pulling {model}: HTTP {e.code} {e.read().decode('utf-8', 'replace')}") from e
+        except urllib.error.URLError as e:
+            raise LLMError(f"Can't reach Ollama at {self.base_url} ({e.reason}). Is `ollama serve` running?") from e
+
     def embed(self, model: str, texts: List[str]) -> List[List[float]]:
         data = self._request(
             "POST", "/api/embed", {"model": model, "input": texts, "keep_alive": self.keep_alive}

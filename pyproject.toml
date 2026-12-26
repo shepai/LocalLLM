@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ponder-llm"
-version = "0.3.0"
-description = "SHEP: a local research assistant that plans, searches, cross-checks and answers using Ollama models."
+version = "0.6.0"
+description = "SHEP: a local AI assistant on Ollama with chat, 3D design (OpenSCAD), coding and research modes."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
@@ -29,7 +29,7 @@ shep = "ponder.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-ponder = ["web/*.html", "personas/*/*"]
+ponder = ["web/*.html", "personas/*/*", "modes/*.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

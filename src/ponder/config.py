@@ -42,25 +42,25 @@ EFFORT_PRESETS: Dict[str, Dict[str, Any]] = {
     # notes. No thinking anywhere.
     "low": dict(
         max_rounds=1, queries_per_round=2, results_per_query=3, pages_per_round=3,
-        chunks_per_page=3, max_notes_in_prompt=20,
+        chunks_per_page=3, max_notes_in_prompt=20, files_chars=6_000, design_checks=0,
         drafters=list, use_judge=False, think_stages=(),
     ),
     # Two drafters and a judge, up to two rounds. Only the final answer uses thinking.
     "medium": dict(
         max_rounds=2, queries_per_round=3, results_per_query=4, pages_per_round=4,
-        chunks_per_page=3, max_notes_in_prompt=30,
+        chunks_per_page=3, max_notes_in_prompt=30, files_chars=12_000, design_checks=1,
         drafters=_two_drafters, use_judge=True, think_stages=("write", "direct"),
     ),
     # The full pipeline: three drafters, thinking everywhere, up to three rounds.
     "high": dict(
         max_rounds=3, queries_per_round=4, results_per_query=5, pages_per_round=6,
-        chunks_per_page=4, max_notes_in_prompt=40,
+        chunks_per_page=4, max_notes_in_prompt=40, files_chars=16_000, design_checks=2,
         drafters=_three_drafters, use_judge=True, think_stages=ALL_THINK,
     ),
     # Wider and deeper: more queries and pages each round, up to five rounds.
     "extra": dict(
         max_rounds=5, queries_per_round=6, results_per_query=6, pages_per_round=10,
-        chunks_per_page=6, max_notes_in_prompt=60,
+        chunks_per_page=6, max_notes_in_prompt=60, files_chars=24_000, design_checks=3,
         drafters=_three_drafters, use_judge=True, think_stages=ALL_THINK,
     ),
 }
@@ -85,6 +85,7 @@ class Config:
     judge_model: Optional[str] = None     # cross-referencing the drafts
     writer_model: Optional[str] = None    # final answer
     embed_model: Optional[str] = None     # e.g. "nomic-embed-text"; None = keyword (BM25) ranking
+    vision_model: Optional[str] = None    # looks at renders in 3D design mode, e.g. "qwen3-vl:8b"
     drafters: List[DrafterSpec] = field(default_factory=_two_drafters)     # (effort)
     use_judge: bool = True                # (effort) cross-check drafts and loop on gaps
     think: bool = True                    # master switch for the model's built-in thinking
@@ -104,6 +105,9 @@ class Config:
     chunks_per_page: int = 3              # (effort)
     chunk_chars: int = 1200
     max_notes_in_prompt: int = 30         # (effort)
+    files_chars: int = 12_000             # (effort) attached-file text per prompt; more = excerpts
+    design_checks: int = 1                # (effort) 3D design: look-at-the-renders-and-revise rounds
+    design_fix_attempts: int = 3          # 3D design: tries at fixing compile errors per version
     force_mode: Optional[str] = None      # "direct" or "research" to skip the router
 
     # --- persona & conversation ------------------------------------------------
@@ -124,16 +128,21 @@ class Config:
 
     # Preset fields you set yourself; changing effort later leaves these alone.
     pinned: FrozenSet[str] = frozenset()
+    # Model roles (and "effort") you set yourself, e.g. --model; chat modes leave these alone.
+    explicit_models: FrozenSet[str] = frozenset()
 
     # --- effort helpers ---------------------------------------------------------
     @classmethod
-    def from_effort(cls, effort: str = DEFAULT_EFFORT, **overrides: Any) -> "Config":
+    def from_effort(cls, effort: Optional[str] = None, **overrides: Any) -> "Config":
         """A config for an effort level. Any keyword you pass beats the preset, e.g.
-        Config.from_effort("low", max_rounds=2, model="qwen3:8b")."""
+        Config.from_effort("low", max_rounds=2, model="qwen3:8b"). Naming an effort here also
+        means chat modes keep it instead of using their own default effort."""
         cfg = cls(**{k: v for k, v in overrides.items() if k != "pinned"})
         pinned = frozenset(overrides) & frozenset(EFFORT_PRESETS[DEFAULT_EFFORT])
         cfg.pinned = cfg.pinned | pinned
-        return cfg.with_effort(effort)
+        if effort is not None:
+            cfg.explicit_models = cfg.explicit_models | {"effort"}
+        return cfg.with_effort(effort or DEFAULT_EFFORT)
 
     def with_effort(self, effort: str) -> "Config":
         """A copy at another effort level, keeping any pinned settings."""

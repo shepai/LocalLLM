@@ -13,6 +13,9 @@ tagline = "a local AI research assistant"
 # Markdown files SHEP reads to answer questions about itself and its creator.
 # Paths are relative to this file. Add as many as you like.
 knowledge_files = ["about_shep.md", "about_dexter.md"]
+# Logo shown in the web page and desktop app (PNG, relative to this file). SHEP's eye is from
+# shepai.github.io.
+logo = "logo.png"
 
 [traits]
 sarcasm = 0       # 0 none ... 10 relentlessly sarcastic

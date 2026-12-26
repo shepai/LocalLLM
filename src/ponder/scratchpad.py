@@ -15,6 +15,7 @@ class Note:
     title: str
     subquestion: str = ""
     round: int = 1
+    meta: Dict[str, Any] = field(default_factory=dict)   # paper metadata when from a paper
 
 
 @dataclass
@@ -23,8 +24,9 @@ class Scratchpad:
     queries_done: Set[str] = field(default_factory=set)
     urls_seen: Set[str] = field(default_factory=set)
 
-    def add_note(self, text: str, url: str, title: str, subquestion: str, round_: int) -> Note:
-        note = Note(f"N{len(self.notes) + 1}", text.strip(), url, title, subquestion, round_)
+    def add_note(self, text: str, url: str, title: str, subquestion: str, round_: int,
+                 meta: Optional[Dict[str, Any]] = None) -> Note:
+        note = Note(f"N{len(self.notes) + 1}", text.strip(), url, title, subquestion, round_, meta or {})
         self.notes.append(note)
         return note
 

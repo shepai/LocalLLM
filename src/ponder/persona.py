@@ -101,6 +101,7 @@ class Persona:
     extra: str = ""
     knowledge: str = ""          # concatenated knowledge files
     source: str = ""             # where it was loaded from
+    logo_path: Optional[Path] = None   # PNG logo for the web page / desktop app
 
     # -- loading -------------------------------------------------------------
     @classmethod
@@ -114,7 +115,7 @@ class Persona:
 
         ident = data.get("identity", {})
         style = data.get("style", {})
-        traits = dict(DEFAULT_TRAITS)
+        traits: Dict[str, float] = {k: float(v) for k, v in DEFAULT_TRAITS.items()}
         for k, v in (data.get("traits", {}) or {}).items():
             if k in TRAITS:
                 try:
@@ -131,7 +132,13 @@ class Persona:
                 raise FileNotFoundError(f"{p}: knowledge file not found: {kp}")
             parts.append(kp.read_text(encoding="utf-8").strip())
 
+        logo = ident.get("logo")
+        logo_path = (p.parent / logo).resolve() if logo else None
+        if logo_path is not None and not logo_path.exists():
+            logo_path = None
+
         return cls(
+            logo_path=logo_path,
             name=ident.get("name", "SHEP"),
             creator=ident.get("creator", ""),
             tagline=ident.get("tagline", "an AI assistant"),

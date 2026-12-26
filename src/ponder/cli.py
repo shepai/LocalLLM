@@ -1,6 +1,11 @@
 """Command line.
 
     ponder "your question"            ask once in the terminal
+    ponder -i notes/ -o out/ "..."    with files in, files out
+    ponder gui                        desktop app
+    ponder --mode cad "a servo bracket"   use a chat mode (chat, cad, code, research)
+    ponder models [pull [--lite]]     see / download each mode's models
+    ponder modes init                 copy modes.toml to ~/.shep to edit
     ponder serve                      web page + API
     ponder discord                    Discord bot (@mention it)
     ponder persona init my-shep       copy SHEP's personality files to edit
@@ -19,20 +24,23 @@ from . import __version__
 from .config import DEFAULT_EFFORT, EFFORTS, Config, DrafterSpec
 from .llm import LLMError, OllamaClient
 
-SUBCOMMANDS = ("serve", "discord", "persona")
+SUBCOMMANDS = ("serve", "discord", "persona", "gui", "models", "modes")
 
 
 # --- shared options -------------------------------------------------------------
 def _add_model_options(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("models and research")
-    g.add_argument("-e", "--effort", choices=EFFORTS, default=os.environ.get("PONDER_EFFORT", DEFAULT_EFFORT),
-                   help="how much time to spend: low (fast, one pass) · medium (default) · "
-                        "high (full cross-checking) · extra (wider and deeper). Or set PONDER_EFFORT")
-    g.add_argument("-m", "--model", default=Config.model, help="main model (default %(default)s)")
+    g.add_argument("--mode", default=os.environ.get("PONDER_MODE"),
+                   help="chat mode: chat, cad (3D design), code, research (see `shep models`)")
+    g.add_argument("-e", "--effort", choices=EFFORTS, default=os.environ.get("PONDER_EFFORT"),
+                   help="how much time to spend: low (fast, one pass) · medium · high (full "
+                        "cross-checking) · extra (wider and deeper). Default: the mode's own. Or set PONDER_EFFORT")
+    g.add_argument("-m", "--model", help="main model (default: the mode's, see `shep models`)")
     g.add_argument("--fast-model", help="model for routing/planning/distilling")
     g.add_argument("--judge-model", help="model for cross-checking drafts")
     g.add_argument("--writer-model", help="model for the final answer")
     g.add_argument("--embed-model", help="embedding model for ranking, e.g. nomic-embed-text")
+    g.add_argument("--vision-model", help="model that checks 3D renders, e.g. qwen3-vl:8b")
     g.add_argument("--drafters", help="comma list of role[:model], e.g. analyst,sceptic:gemma3:12b,synthesiser")
     g.add_argument("-r", "--rounds", type=int, help="max research rounds (overrides the effort level)")
     g.add_argument("--pages", type=int, help="pages read per round (overrides the effort level)")
@@ -49,12 +57,16 @@ def _add_model_options(p: argparse.ArgumentParser) -> None:
 
 
 def _config_from(args: argparse.Namespace) -> Config:
+    explicit = {role for role in ("model", "fast_model", "judge_model", "writer_model", "vision_model")
+                if getattr(args, role, None)}
     kwargs = dict(
-        model=args.model,
+        model=args.model or Config.model,
         fast_model=args.fast_model,
         judge_model=args.judge_model,
         writer_model=args.writer_model,
         embed_model=args.embed_model,
+        vision_model=args.vision_model,
+        explicit_models=frozenset(explicit),
         search_backend=args.search,
         searxng_url=args.searxng_url,
         ollama_url=args.ollama_url,
@@ -98,6 +110,12 @@ def _ask_parser() -> argparse.ArgumentParser:
         epilog='examples:  ponder "why is the sky blue?"   ponder -e low "quick question"   ponder serve',
     )
     p.add_argument("question", nargs="*", help="the question")
+    f = p.add_argument_group("files")
+    f.add_argument("-i", "--input", action="append", default=[], metavar="PATH",
+                   help="file or folder to give SHEP as context (repeat for more)")
+    f.add_argument("-o", "--output", metavar="FOLDER",
+                   help="let SHEP write files, saved into this folder")
+    f.add_argument("--force", action="store_true", help="overwrite existing files in the output folder")
     _add_model_options(p)
     p.add_argument("--trace", metavar="FILE", help="save a JSON trace of every step and LLM call")
     p.add_argument("-q", "--quiet", action="store_true", help="hide progress")
@@ -106,36 +124,125 @@ def _ask_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _check(cfg: Config) -> int:
+def _models_table(cfg: Config, mode_id: Optional[str] = None) -> int:
+    """What's downloaded, and which models each mode will use."""
+    from .modes import ROLES, load_modes, resolve
     client = OllamaClient(cfg.ollama_url, timeout=10)
     try:
         have = client.list_models()
     except LLMError as e:
         print(e, file=sys.stderr)
         return 1
-    wanted = {cfg.model, cfg.fast_model, cfg.judge_model, cfg.writer_model, cfg.embed_model}
-    wanted |= {d.model for d in cfg.drafters}
-    wanted.discard(None)
+    modes = load_modes()
+    def mark(name: Optional[str]) -> str:
+        if not name:
+            return "—"
+        ok = name in have or (":" not in name and f"{name}:latest" in have)
+        return f"{'✓' if ok else '✗'} {name}"
+    missing_any = False
+    for mode in modes.modes.values():
+        if mode_id and mode.id != mode_id:
+            continue
+        res = resolve(mode, have)
+        state = {"full": "using full models", "lite": "using lite models", "mixed": "using a mix of full and lite",
+                 "missing": "models missing"}.get(res.tier, res.tier)
+        print(f"\n{mode.name} ({mode.id}) — {state}")
+        print(f"  {'role':<13}{'full':<28}{'lite':<28}")
+        for role in ROLES:
+            if mode.full.get(role) or mode.lite.get(role):
+                print(f"  {role:<13}{mark(mode.full.get(role)):<28}{mark(mode.lite.get(role)):<28}")
+        if res.missing:
+            missing_any = True
+            print("  needs: " + "  ".join(f"ollama pull {m}" for m in res.missing))
+    print(f"\n(modes from {modes.source})")
+    if missing_any:
+        print("Download everything with:  shep models pull        (or: shep models pull --lite)")
+    return 0
 
-    def present(name: str) -> bool:
-        return name in have or (":" not in name and f"{name}:latest" in have)
 
-    ok = True
-    for name in sorted(wanted):
-        if present(name):
-            print(f"  ok       {name}")
-        else:
-            ok = False
-            print(f"  missing  {name}   →  ollama pull {name}")
+def _check(cfg: Config) -> int:
+    code = _models_table(cfg)
+    if code:
+        return code
     persona = _load_persona(cfg)
-    print(f"  persona  {persona.name} ({persona.source})")
-    print(f"  effort   {cfg.describe()}")
-    print("Ollama is running." if ok else "Pull the missing models, then try again.")
-    return 0 if ok else 1
+    print(f"persona  {persona.name} ({persona.source})")
+    from .cad import find_openscad
+    scad = find_openscad()
+    print(f"openscad {scad or 'not found — install it from https://openscad.org for 3D design mode'}")
+    return 0
+
+
+def _cmd_models(argv: List[str]) -> int:
+    p = argparse.ArgumentParser(prog="ponder models", description="See and download each mode's models.")
+    p.add_argument("action", nargs="?", choices=["list", "pull"], default="list")
+    p.add_argument("--lite", action="store_true", help="pull the lite (smaller) models instead of the full ones")
+    p.add_argument("--both", action="store_true", help="pull both full and lite models")
+    p.add_argument("--mode", help="only this mode")
+    p.add_argument("--ollama-url", default=Config.ollama_url)
+    args = p.parse_args(argv)
+    cfg = Config(ollama_url=args.ollama_url)
+    if args.action == "list":
+        return _models_table(cfg, args.mode)
+    from .modes import load_modes
+    modes = load_modes()
+    if args.mode and args.mode not in modes.modes:
+        print(f"ponder: no mode {args.mode!r}; modes are {', '.join(modes.ids())}", file=sys.stderr)
+        return 2
+    tier = "both" if args.both else ("lite" if args.lite else "full")
+    names = modes.models_to_pull(tier, args.mode)
+    client = OllamaClient(cfg.ollama_url, timeout=30)
+    try:
+        have = set(client.list_models())
+    except LLMError as e:
+        print(e, file=sys.stderr)
+        return 1
+    todo = [n for n in names if n not in have and f"{n}:latest" not in have]
+    if not todo:
+        print(f"All {tier} models are already downloaded.")
+        return 0
+    print(f"Pulling {len(todo)} model(s): {', '.join(todo)}")
+    for name in todo:
+        last = [""]
+        def progress(status: str, done: int, total: int) -> None:
+            line = f"  {name}: {status}" + (f" {done / 1e9:.1f}/{total / 1e9:.1f} GB" if total else "")
+            if line != last[0]:
+                print("\r" + line.ljust(70), end="", flush=True)
+                last[0] = line
+        try:
+            client.pull(name, progress)
+            print(f"\r  {name}: done".ljust(72))
+        except LLMError as e:
+            print(f"\n  {e}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("\nStopped. Run the same command again to carry on.", file=sys.stderr)
+            return 130
+    return 0
+
+
+def _cmd_modes(argv: List[str]) -> int:
+    from .modes import init_modes, load_modes
+    p = argparse.ArgumentParser(prog="ponder modes", description="Chat modes.")
+    p.add_argument("action", nargs="?", choices=["list", "init"], default="list")
+    args = p.parse_args(argv)
+    if args.action == "init":
+        try:
+            path = init_modes()
+        except FileExistsError as e:
+            print(f"ponder: {e}", file=sys.stderr)
+            return 1
+        print(f"Created {path}. Edit it; SHEP uses it from now on (delete it to go back to the defaults).")
+        return 0
+    modes = load_modes()
+    for m in modes.modes.values():
+        star = " (default)" if m.id == modes.default else ""
+        print(f"{m.id:<10}{m.name}{star} — {m.description}")
+    print(f"\n(from {modes.source})")
+    return 0
 
 
 def _cmd_ask(argv: List[str]) -> int:
-    from .agent import Researcher
+    from .service import Assistant
 
     parser = _ask_parser()
     args = parser.parse_args(argv)
@@ -151,22 +258,57 @@ def _cmd_ask(argv: List[str]) -> int:
     def show(stage: str, message: str, _data: dict) -> None:
         print(f"  [{stage}] {message}", file=sys.stderr, flush=True)
 
-    researcher = Researcher(cfg, persona=_load_persona(cfg), on_event=None if args.quiet else show)
+    from .files import FileError, describe_inputs, load_inputs
+
+    inputs = []
+    if args.input:
+        try:
+            inputs = load_inputs(args.input)
+        except FileError as e:
+            print(f"ponder: {e}", file=sys.stderr)
+            return 2
+        if not inputs:
+            print("ponder: none of the inputs contained readable text", file=sys.stderr)
+            return 2
+        if not args.quiet:
+            print("  [files] attached:\n" + "\n".join("    " + l for l in describe_inputs(inputs).splitlines()[:30]),
+                  file=sys.stderr)
+
+    assistant = Assistant(cfg, persona=_load_persona(cfg))
+    if args.mode and args.mode not in assistant.modes.modes:
+        print(f"ponder: no mode {args.mode!r}; modes are {', '.join(assistant.modes.ids())}", file=sys.stderr)
+        return 2
     try:
-        result = researcher.run(question)
+        result = assistant.ask(question, on_event=None if args.quiet else show, files=inputs,
+                               output=bool(args.output), mode=args.mode,
+                               effort=None)
     except LLMError as e:
         print(f"ponder: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130
-    finally:
-        trace = getattr(researcher, "trace", None)
-        if args.trace and trace is not None:
-            trace.save(args.trace)
-            print(f"  trace saved to {args.trace}", file=sys.stderr)
+    if args.trace and result.trace is not None:
+        result.trace.save(args.trace)
+        print(f"  trace saved to {args.trace}", file=sys.stderr)
+    if result.files and not args.output:
+        args.output = "."  # design mode always produces files: save them here
 
     print()
     print(result.format())
+    if args.output:
+        if result.files:
+            try:
+                written = result.save_files(args.output, force=args.force)
+            except FileError as e:
+                print(f"\nponder: {e}", file=sys.stderr)
+                return 1
+            print(f"\nWrote {len(written)} file(s) to {args.output}:")
+            for w in written:
+                print(f"  {w}")
+        else:
+            print("\n(no files were written)", file=sys.stderr)
+        for problem in result.file_problems:
+            print(f"  warning: {problem}", file=sys.stderr)
     if not args.quiet:
         print(f"\n({result.timing()})", file=sys.stderr)
     return 0
@@ -214,7 +356,7 @@ def _cmd_discord(argv: List[str]) -> int:
     cfg = _config_from(args)
     assistant = Assistant(cfg, persona=_load_persona(cfg), max_concurrent=args.concurrent)
     run_bot(assistant, token, history_messages=cfg.history_messages,
-            respond_in_dms=not args.no_dms, allowed_channels=channels)
+            respond_in_dms=not args.no_dms, allowed_channels=channels, default_mode=args.mode)
     return 0
 
 
@@ -244,11 +386,23 @@ def _cmd_persona(argv: List[str]) -> int:
     return 0
 
 
+# --- ponder gui -----------------------------------------------------------------
+def _cmd_gui(argv: List[str]) -> int:
+    p = argparse.ArgumentParser(prog="ponder gui", description="Desktop app.")
+    _add_model_options(p)
+    args = p.parse_args(argv)
+    cfg = _config_from(args)
+    from .gui import run_gui
+
+    return run_gui(cfg, _load_persona(cfg))
+
+
 # --- entry point ----------------------------------------------------------------
 def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in SUBCOMMANDS:
-        return {"serve": _cmd_serve, "discord": _cmd_discord, "persona": _cmd_persona}[argv[0]](argv[1:])
+        return {"serve": _cmd_serve, "discord": _cmd_discord, "persona": _cmd_persona,
+                "gui": _cmd_gui, "models": _cmd_models, "modes": _cmd_modes}[argv[0]](argv[1:])
     return _cmd_ask(argv)
 
 

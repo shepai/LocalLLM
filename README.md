@@ -7,7 +7,8 @@ SHEP is a local research assistant that thinks things through, running entirely 
 It decides whether a question needs research, plans searches, reads pages, has several "voices"
 draft answers, cross-checks them against the sources, and loops until the question is answered.
 Then it writes an answer with citations. You can use it from the terminal, from Python, through a
-web page, or as a Discord bot.
+web page, a desktop app, or as a Discord bot. You can attach files and folders for it to work
+from, and let it write files and folders back.
 
 ```
 question (+ recent conversation)
@@ -33,25 +34,105 @@ plan sub-questions + search queries
 ## Install
 
 ```bash
-ollama pull qwen3:14b            # ~9 GB VRAM; qwen3:8b for smaller cards, qwen3:32b for 24 GB
-ollama pull nomic-embed-text     # optional, better ranking of page chunks
+pip install -e ".[discord]"      # from the unzipped folder (drop [discord] if you don't need the bot)
 
-pip install -e .                 # from the unzipped folder
-pip install -e ".[discord]"      # also install the Discord bot
-
-shep --check                     # Ollama running? models pulled? persona loaded?
+shep models pull                 # download the full models for every mode (see "Modes" below)
+shep models pull --lite          # ...or the smaller set, for less powerful PCs
+shep --check                     # Ollama running? which models each mode will use? OpenSCAD found?
 ```
+
+For 3D design mode, also install [OpenSCAD](https://openscad.org). SHEP finds it on PATH or in the
+usual install folder, or set `OPENSCAD` to its path.
 
 `shep` and `ponder` are the same command.
 
+## Modes
+
+Every chat has a mode, picked from the dropdown at the top (web page and desktop app), with
+`--mode` on the command line, or `!cad` / `!code` / `!research` / `!chat` on Discord, where the
+channel stays in that mode until you change it.
+
+| mode | for | full models | lite models |
+|---|---|---|---|
+| **Chat** | everyday questions; researches when needed | qwen3:14b + qwen3:8b | qwen3:4b + qwen3:1.7b |
+| **3D design** | designing and editing OpenSCAD models | qwen3-coder:30b, qwen3:8b, vision qwen3-vl:8b | qwen2.5-coder:7b, qwen3:4b, vision qwen3-vl:4b |
+| **Coding** | writing, explaining and fixing code | qwen3-coder:30b + qwen3:8b | qwen2.5-coder:7b + qwen3:4b |
+| **Research** | literature reviews and paper writing | qwen3:30b + qwen3:8b | qwen3:8b + qwen3:4b |
+
+**Full or lite.** SHEP uses the full models by default. For each model it falls back to the lite one
+only if the full one isn't downloaded, so `shep models pull --lite` on a smaller PC just works, and
+a mix is fine too. `shep models` shows what's downloaded and what each mode will use; the web page
+shows "lite" or "models missing" next to the mode picker. The 30B models are 19 GB, so they run
+fully on the GPU with 24 GB of VRAM. With less they still run, but slower, because Ollama puts part
+of the model on the CPU. That's the main reason to choose lite.
+
+**3D design mode** runs a design loop:
+1. looks up real dimensions and specs for the parts it must fit (servos, bearings, screws, boards)
+   and any OpenSCAD functions it's unsure of;
+2. writes parametric OpenSCAD (key dimensions as variables at the top, in mm, sitting on the build plate);
+3. compiles it with OpenSCAD and fixes any errors (up to 3 tries);
+4. renders iso, front, right and top views and measures the STL (bounding box, volume);
+5. the vision model looks at the renders and measurements and lists what's wrong, the coder revises,
+   and it repeats (0 / 1 / 2 / 3 checks at low / medium / high / extra effort);
+6. hands back `name.scad`, `name.stl` and the renders, and says what to tweak.
+
+You see the renders and a 3D view you can rotate (web page) or the renders and an "Open the STL"
+link (desktop app). To edit an existing design, attach your `.scad`. Other `.scad` files you attach
+are available to `use`/`include`.
+
+**Research mode** searches real papers through Semantic Scholar (with arXiv as a backup) and works
+from their abstracts. Every citation is a real paper with its DOI or arXiv link, and you get
+**BibTeX** for everything cited (a "Copy BibTeX" button, or a `references.bib` file when SHEP can
+write files). It's told never to cite from memory.
+
+**Customise:** `shep modes init` copies `modes.toml` to `~/.shep/modes.toml`. Edit the models,
+effort, instructions (`prompt`) and tools (`web`, `papers`, `openscad`) for each mode, or add your
+own modes. Delete the file to go back to the defaults. A model you pass yourself (`--model`) beats
+the mode's.
+
+## Themes, saved chats and settings
+
+The web page and the desktop app both have a sidebar with SHEP's logo, **+ New chat**, and every past
+chat (grouped by day on the web page), with rename and delete. Open one to carry on where you left
+off: SHEP gets that chat's history as context.
+
+**Settings** (bottom of the sidebar) has:
+
+- **Theme:** System (follows your OS), Light, Dark or Custom. With Custom you pick a
+  **primary** colour (the background) and a **secondary** colour (buttons, your messages, links).
+  Text automatically switches between black and white, whichever reads better, and the preview
+  updates as you pick.
+- **Models for each mode:** which are in use (full or lite) and which are missing.
+
+The effort level and "can write files" follow the mode you pick (3D design writes files by default),
+and you can change them for any message.
+
+Everything is saved in one folder, shared by the web page and the desktop app, so a chat started in
+one shows up in the other:
+
+```
+~/.shep/settings.json     theme, colours, defaults
+~/.shep/chats/*.json      one file per chat
+~/.shep/files/<id>/       files SHEP wrote, so download links keep working
+```
+
+Set `SHEP_HOME` to keep it somewhere else. Deleting a chat also deletes the files it wrote there.
+On the web page these need the access token if you set one; download links don't, because the link
+itself is the key.
+
+The logo is SHEP's eye from shepai.github.io. It's part of the persona (`logo = "logo.png"` in
+`persona.toml`), so a custom persona can use its own.
+
 ## Effort: speed vs. thoroughness
 
-Every way of using SHEP takes an effort level that sets how much work each stage does:
+Every way of using SHEP takes an effort level that sets how much work each stage does. Each mode
+has its own default (Chat: low, 3D design and Coding: medium, Research: high), and you can change it
+for any message:
 
 | effort | rounds | pages / round | drafts + judge | model "thinking" | good for |
 |---|---|---|---|---|---|
 | `low` | 1 | 3 | none: answers straight from the notes | off | quick lookups |
-| `medium` *(default)* | up to 2 | 4 | 2 drafters + judge | final answer only | most questions |
+| `medium` | up to 2 | 4 | 2 drafters + judge | final answer only | most questions |
 | `high` | up to 3 | 6 | 3 drafters + judge | every stage | things worth checking properly |
 | `extra` | up to 5 | 10 | 3 drafters + judge | every stage | deep research |
 
@@ -68,6 +149,48 @@ export PONDER_EFFORT=low           # change the default for every command
 
 Each answer reports its effort level and how long it took, so you can compare. For more speed at any
 level, set a smaller `--fast-model` (e.g. `qwen3:4b`). It does the many small page-reading calls.
+
+## Files in, files out
+
+Attach files or whole folders as context: text, markdown, code, PDF, Word (.docx) and HTML.
+Images, binaries, hidden folders, `node_modules` and the like are skipped. SHEP cites your files
+like web sources (`[2] notes/week3.md (attached file)`), and if the task is only about your files
+(summarise, explain, edit) it skips web search.
+
+Small attachments go into the prompt whole. A big folder is split into pieces and only the most
+relevant pieces are used. How much text fits depends on the effort level (about 6k / 12k / 16k / 24k
+characters for low / medium / high / extra). For big file jobs, also raise the context: `--ctx 32768`.
+
+Let SHEP write files and it can create or rewrite whole files and folders. It only ever writes
+inside the output folder you choose: absolute paths and `..` are refused, nothing is overwritten
+without `--force`, and nothing it writes is ever run.
+
+```bash
+shep -i notes/ -i paper.pdf "what are the open questions across these?"
+shep -i notes/ -o revision/ "turn these into a one-page revision sheet per topic"
+shep -i my_script.py -o fixed/ "add argparse and docstrings"     # rewritten file lands in fixed/
+```
+
+```python
+from ponder import Researcher, load_inputs
+result = Researcher().run("summarise into summary.md", files=load_inputs(["notes/"]), output=True)
+result.files                 # [OutputFile(path="summary.md", content=...)]
+result.save_files("out/")
+```
+
+## Desktop app
+
+```bash
+shep gui                      # takes the same --model / --effort / --persona options
+```
+
+A window with the chat on the left. On the right you can attach files and folders, tick
+**SHEP can write files**, choose where they're saved (default `~/SHEP_outputs`, with a new folder
+for each answer), open that folder, and watch the steps live. Pick the effort at the top. Enter
+sends and Shift+Enter adds a new line.
+
+It uses tkinter, which comes with Python from python.org on Windows and macOS. On Ubuntu or
+Debian: `sudo apt install python3-tk`.
 
 ## 1. Terminal
 
@@ -86,7 +209,10 @@ PONDER_TOKEN=pick-a-long-secret shep serve --host 0.0.0.0     # whole home netwo
 ```
 
 Open `http://<pc-name-or-ip>:8000` on any device. The page shows SHEP's progress live, renders the
-answer with clickable citations, and keeps the conversation so follow-up questions work. With a
+answer with clickable citations, and keeps the conversation so follow-up questions work. Use
+**+ Files** / **+ Folder** (or drag files onto the page) to attach up to 25 MB. Tick
+**SHEP can write files** to get a download box with each file (previewable) and a zip of everything.
+Download links last an hour. With a
 token set, the page asks for it once and remembers it.
 
 **Reaching it from outside your home:** don't open a port on your router. Use
@@ -98,7 +224,11 @@ API, if you want to build your own front end:
 
 ```
 POST /api/ask   {"question": "...", "history": [{"role": "user"|"assistant", "content": "..."}],
-                 "effort": "low"|"medium"|"high"|"extra"}
+                 "effort": "low"|"medium"|"high"|"extra",
+                 "files": [{"name": "notes/a.md", "data": "<base64>"}], "output": true}
+GET  /api/files/<files_id>.zip     files SHEP wrote (files_id comes in the result)
+GET/POST /api/settings · GET/POST /api/chats · GET/POST/DELETE /api/chats/<id>
+(send "chat_id" with /api/ask to continue a saved chat; see server.py for details)
                 Authorization: Bearer <token>
 → newline-delimited JSON: {"type":"queued"} … {"type":"progress",...} … {"type":"result","answer","sources",...}
 GET  /api/info  → {"name","creator","model","auth"}
@@ -119,7 +249,9 @@ export DISCORD_TOKEN=your-token        # Windows PowerShell: $env:DISCORD_TOKEN=
 shep discord
 ```
 
-@mention SHEP in any channel, or DM it. It replies to your message, updates the reply with its
+@mention SHEP in any channel, or DM it. Files attached to your message are read as context. Add
+`!files` to get files back as attachments: a few files come as themselves, and anything with
+folders comes as a zip. Options combine, e.g. `@SHEP !files !low make a cheat sheet from this`. It replies to your message, updates the reply with its
 progress while it works, and edits in the answer with sources when it's done. It remembers the last
 few messages per channel, so follow-ups work. Options: `--channels 123,456` limits it to those
 channels; `--no-dms` ignores DMs. It can never ping @everyone, roles or users.
@@ -213,6 +345,13 @@ src/ponder/
   service.py       shared front door with a queue (used by the server and the bot)
   server.py        web server + API (standard library only)
   web/index.html   the chat page
+  files.py         reading attachments, parsing and safely writing output files
+  store.py         saved chats, settings and written files (~/.shep)
+  theme.py         light / dark / custom palettes, black-or-white text contrast
+  modes/           modes.toml (built-in modes) + loader with full/lite fallback
+  cad.py           OpenSCAD: compile, render views, read and measure STL
+  papers.py        Semantic Scholar + arXiv search, BibTeX
+  gui.py           the desktop app (controller + tkinter window)
   discord_bot.py   the Discord bot
   config.py · llm.py · search.py · fetch.py · text.py · scratchpad.py · cli.py
 tests/             offline tests with a fake LLM, search engine and fetcher

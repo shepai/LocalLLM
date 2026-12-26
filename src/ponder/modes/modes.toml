@@ -1,0 +1,95 @@
+# SHEP chat modes
+# ------------------------------------------------------------------------------
+# Each chat has a mode. A mode picks the models, the default effort, extra instructions and tools.
+#
+# Every mode lists two model sets:
+#   full  -- the better models (used by default)
+#   lite  -- smaller models for less powerful PCs
+# For each role SHEP uses the full model if it's downloaded, otherwise the lite one if that's
+# downloaded, otherwise it asks you to pull the full one.
+#
+#   shep models              what's downloaded and what each mode will use
+#   shep models pull         download the full set      (add --mode cad for just one mode)
+#   shep models pull --lite  download the lite set
+#
+# Roles:  model         main model (drafts and writes answers; writes code in code/cad modes)
+#         fast_model    many small calls: routing, planning, reading pages
+#         vision_model  looks at renders of 3D designs (cad mode)
+#
+# To customise: `shep modes init` copies this file to ~/.shep/modes.toml, which SHEP then uses.
+
+default = "chat"
+
+[modes.chat]
+name = "Chat"
+description = "Everyday questions and conversation; researches when it needs to"
+effort = "low"
+tools = ["web"]
+prompt = ""
+
+[modes.chat.full]
+model = "qwen3:14b"        # 9.3 GB
+fast_model = "qwen3:8b"    # 5.2 GB
+
+[modes.chat.lite]
+model = "qwen3:4b"         # 2.5 GB
+fast_model = "qwen3:1.7b"  # 1.4 GB
+
+
+[modes.cad]
+name = "3D design"
+description = "Designs and edits OpenSCAD models, looks up specs, renders and checks its work"
+effort = "medium"
+tools = ["web", "openscad"]
+write_files = true
+prompt = """You are in 3D design mode. You design parametric models in OpenSCAD for 3D printing.
+Work in millimetres. Put the key dimensions as named variables at the top so they're easy to
+change. Use real dimensions for real parts (servos, bearings, screws, boards) from the research
+notes, and say where a dimension is assumed."""
+
+[modes.cad.full]
+model = "qwen3-coder:30b"      # 19 GB, writes the OpenSCAD
+fast_model = "qwen3:8b"
+vision_model = "qwen3-vl:8b"   # 6.1 GB, checks the renders
+
+[modes.cad.lite]
+model = "qwen2.5-coder:7b"     # 4.7 GB
+fast_model = "qwen3:4b"
+vision_model = "qwen3-vl:4b"   # 3.3 GB
+
+
+[modes.code]
+name = "Coding"
+description = "Writes, explains and fixes code; attach files or folders to work on them"
+effort = "medium"
+tools = ["web"]
+prompt = """You are in coding mode. Give complete, runnable code with the imports it needs, follow
+the style of any attached code, explain briefly what changed and why, and point out anything
+you're unsure of rather than guessing an API."""
+
+[modes.code.full]
+model = "qwen3-coder:30b"
+fast_model = "qwen3:8b"
+
+[modes.code.lite]
+model = "qwen2.5-coder:7b"
+fast_model = "qwen3:4b"
+
+
+[modes.research]
+name = "Research"
+description = "Literature reviews and paper writing from real, cited papers (with BibTeX)"
+effort = "high"
+tools = ["papers", "web"]
+prompt = """You are in research mode, helping with literature reviews and academic writing.
+Write in clear, formal academic English. Cite only papers and sources from the research notes,
+never from memory, and never invent a reference. Say when the evidence is thin or mixed, compare
+methods and findings across papers, and note limitations."""
+
+[modes.research.full]
+model = "qwen3:30b"        # 19 GB MoE, 256K context
+fast_model = "qwen3:8b"
+
+[modes.research.lite]
+model = "qwen3:8b"
+fast_model = "qwen3:4b"
