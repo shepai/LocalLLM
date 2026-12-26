@@ -258,6 +258,8 @@ class CadLLM(FakeLLM):
         if "decide how" in system:
             mode = "design" if "3D design mode" in system else "direct"
             return ChatResponse(json.dumps({"mode": mode, "reason": "r", "standalone_question": "servo bracket"}))
+        if "Plan how to build" in system:
+            return ChatResponse(json.dumps({"buildable": False, "parts": []}))   # this fake writes code
         if "quick look-ups" in system:
             return ChatResponse(json.dumps({"subquestions": [{"question": "servo size", "queries": ["MG996R servo dimensions"]}]}))
         if "extract facts" in system:
@@ -301,7 +303,7 @@ def test_design_loop(fake_openscad):
     assert "size = 41;" in scad.content
     stl = next(f for f in res.files if f.path.endswith(".stl"))
     assert stl.is_binary and read_stl(stl.data).size() == (41.0, 41.0, 41.0)   # files match the final code
-    assert llm.check_images == [4]                     # the vision model saw the four renders...
+    assert llm.check_images == [3]                     # the vision model saw three of the renders...
     assert all("MG996R" not in p and "bracket" not in p for p in llm.describe_prompts)  # ...but not the request
     assert "qwen3-vl:8b" in {m for m, _, _ in llm.calls}
     assert res.sources and res.sources[0].title          # spec note was cited
@@ -454,3 +456,127 @@ def test_modes_init(tmp_path, monkeypatch):
     user.write_text(user.read_text().replace('model = "qwen3:14b"', 'model = "llama3.1:8b"'))
     assert load_modes().get("chat").full["model"] == "llama3.1:8b"
     assert cli.main(["modes", "init"]) == 1      # won't overwrite
+
+
+# --- parts plans ---------------------------------------------------------------------------
+def test_compile_plan():
+    from ponder.cad_plan import PlanError, compile_plan
+    code, warnings = compile_plan({"name": "torus", "variables": {"R": 25, "r": 5},
+                                   "parts": [{"op": "add", "shape": "torus", "params": {"R": "R", "r": "r"}}]})
+    assert "R = 25;" in code and "torus(R = R, r = r);" in code and not warnings
+    code, warnings = compile_plan({"variables": {"w": 40, "t": 3}, "parts": [
+        {"op": "add", "shape": "rounded_box", "params": {"size": ["w", "w", "t"], "r": 3}},
+        {"op": "subtract", "shape": "screw_hole", "params": {"d": 3.2, "h": "t + 1"}, "at": [15, 15, 0]},
+        {"op": "add", "shape": "cylinder", "params": {"d": 5, "h": 2, "fn": 32, "colour": "red"}, "rotate": [0, 90, 0], "at": [0, 0, "t"]}]})
+    assert "difference() {" in code and "translate([15, 15, 0]) screw_hole(d = 3.2, h = t + 1);" in code
+    assert "translate([0, 0, t]) rotate([0, 90, 0]) cylinder(d = 5, h = 2, $fn = 32);" in code
+    assert warnings and "colour" in warnings[0]
+    for bad in ({"parts": []}, {"parts": [{"op": "add", "shape": "blob", "params": {}}]},
+                {"parts": [{"op": "subtract", "shape": "cube", "params": {"size": 1}}]},
+                {"variables": {"x": "big"}, "parts": [{"op": "add", "shape": "cube", "params": {"size": 1}}]},
+                {"parts": [{"op": "add", "shape": "cube", "params": {"size": "zz * 2"}}]}):
+        with pytest.raises(PlanError):
+            compile_plan(bad)
+    code, _ = compile_plan({"parts": [{"op": "add", "shape": "text_plate", "params": {"txt": "Hi there"}}]})
+    assert 'txt = "Hi there"' in code
+
+
+def test_strip_library_shadows():
+    from ponder.cad import strip_library_shadows
+    code = "module torus(R, r) {\n  difference() { cylinder(r = R, h = r); cylinder(r = R - r, h = r); }\n}\nmodule ear() { cube(1); }\ntorus(20, 5);\n"
+    out, removed = strip_library_shadows(code)
+    assert removed == ["torus"] and "module torus" not in out and "module ear" in out and "torus(20, 5);" in out
+
+
+class PlanLLM(CadLLM):
+    """Plans a torus as a cylinder first; the blind check catches it; the revised plan fixes it."""
+
+    def __init__(self, revise_ok=True, **kw):
+        super().__init__(**kw)
+        self.revise_ok = revise_ok
+        self.plans = 0
+
+    def chat(self, model, messages, **kw):
+        system, user = messages[0]["content"], messages[-1]["content"]
+        if "Plan how to build" in system:
+            self.plans += 1
+            self.calls.append((model, "plan", None))
+            return ChatResponse(json.dumps({"buildable": True, "name": "torus", "variables": {"size": 40},
+                "parts": [{"op": "add", "shape": "cylinder", "params": {"d": "size", "h": "size"}}]}))
+        if "this parts plan was checked" in system:
+            assert "cylinder" in user and "Problems found" in user
+            if not self.revise_ok:
+                return ChatResponse(json.dumps({"buildable": True, "parts": [{"op": "add", "shape": "cylinder", "params": {"d": "size", "h": "size"}}], "variables": {"size": 40}}))
+            return ChatResponse(json.dumps({"buildable": True, "name": "torus", "variables": {"R": 25, "r": 5, "size": 60},
+                "parts": [{"op": "add", "shape": "torus", "params": {"R": "R", "r": "r"}}]}))
+        if "Improve this OpenSCAD design" in system:     # code fallback: no better idea
+            code = user.split("```openscad\n", 1)[1].split("```", 1)[0]
+            return ChatResponse("```openscad\n" + code + "```")
+        if "You are shown rendered views" in system:
+            self.check_images.append(len(messages[1].get("images", [])))
+            shape = "torus" if self.checks else "cylinder"
+            return ChatResponse(json.dumps({"shape": shape, "description": f"a solid {shape}"}))
+        if "check a 3D-printable part" in system:
+            self.checks += 1
+            ok = "a solid torus" in user
+            return ChatResponse(json.dumps({"matches": ok, "problems": [] if ok else ["It's a cylinder, not a torus"], "summary": ""}))
+        if "3D design is finished" in system:
+            return ChatResponse("Here is your torus.")
+        return super().chat(model, messages, **kw)
+
+
+class SizedScad(OpenSCAD):
+    """Fake OpenSCAD that 'renders' whatever the code says: size = N cube, torus -> 60 x 60 x 10."""
+
+    def __init__(self):
+        self.exe, self.timeout, self.image_size = "fake", 5, 64
+        self.codes = []
+
+    def render(self, code, views=None, extra_files=None):
+        from ponder.cad import RenderResult
+        self.codes.append(code)
+        if "torus(" in code:
+            size = (60.0, 60.0, 10.0)
+        else:
+            size = (40.0, 40.0, 40.0)
+        return RenderResult(True, [], [], b"solid", {v: b"PNG" for v in ("iso", "front", "right", "top")}, size, 1.0, 10)
+
+
+def test_design_from_parts_plan_with_blind_check_and_plan_revision():
+    llm, scad = PlanLLM(), SizedScad()
+    a = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher(), openscad=scad)
+    events = []
+    res = a.ask("a torus 60 mm across", mode="cad", effort="high", on_event=lambda s, m, d: events.append((s, m)))
+    scad_file = next(f for f in res.files if f.path.endswith(".scad"))
+    assert "torus(R = R, r = r);" in scad_file.content and "module torus" in scad_file.content   # library inlined
+    assert "use <" not in scad_file.content
+    assert res.review.get("matches") is True and "Not right yet" not in res.answer
+    assert llm.plans == 2                                              # two drafts at high effort
+    assert any("plan: add cylinder" in m for _, m in events)
+
+
+def test_honest_when_still_wrong():
+    llm, scad = PlanLLM(revise_ok=False), SizedScad()
+    a = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher(), openscad=scad)
+    events = []
+    res = a.ask("a torus 60 mm across", mode="cad", effort="medium", on_event=lambda s, m, d: events.append((s, m)))
+    assert res.answer.startswith("**Not right yet.** The last check found: It's a cylinder, not a torus")
+    assert any("the plan didn't change" in m for _, m in events)
+    assert any("couldn't produce a different version" in m for _, m in events)
+
+
+def test_vision_output_is_capped(fake_openscad):
+    class Opts(CadLLM):
+        supports_options = True
+
+        def __init__(self):
+            super().__init__()
+            self.max_tokens = {}
+
+        def chat(self, model, messages, *, num_ctx=None, max_tokens=None, **kw):
+            self.max_tokens[messages[0]["content"][:20]] = max_tokens
+            return super().chat(model, messages, **kw)
+    llm = Opts()
+    a = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher(), openscad=fake_openscad)
+    a.ask("a bracket", mode="cad")
+    assert llm.max_tokens.get("You are shown render") == 400

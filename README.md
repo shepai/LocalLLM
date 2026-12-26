@@ -69,15 +69,20 @@ of the model on the CPU. That's the main reason to choose lite.
 **3D design mode** runs a design loop:
 1. looks up real dimensions and specs for the parts it must fit (servos, bearings, screws, boards)
    and any OpenSCAD functions it's unsure of;
-2. writes parametric OpenSCAD (key dimensions as variables at the top, in mm, sitting on the build
-   plate), building from **SHEP's shape library** where it can (below);
+2. **plans the parts:** for anything the shape library can make, the model fills in a short JSON
+   list of parts ("add a torus R=25 r=5", "subtract a screw hole at [15, 15, 0]"), and SHEP turns
+   it into OpenSCAD itself. Small models are much better at filling in a plan than at writing
+   geometry code. For shapes the library can't make, or when you attach a `.scad` to edit, the
+   model writes parametric OpenSCAD directly (key dimensions as variables at the top, in mm);
 3. compiles it with OpenSCAD and fixes any errors (up to 3 tries);
 4. renders iso, front, right and top views and measures the STL (bounding box, volume);
 5. **checks it blind:** the vision model describes the renders *without being told what was asked
    for* ("a cylinder with a hole through it"), then a separate step compares that description and
    the measurements with your request. That's what catches a "torus" that's really a washer: a
    model that knows the request tends to see what it expects;
-6. the coder revises and it repeats (0 / 1 / 2 / 3 checks at low / medium / high / extra effort);
+6. the coder revises the plan (or the code), and it repeats (0 / 1 / 2 / 3 checks at low / medium /
+   high / extra effort). If a revision changes nothing it tries again a different way, and if the
+   last check still says it's wrong, the reply starts with **Not right yet** and what's wrong;
 7. hands back `name.scad`, `name.stl` and the renders, and says what to tweak.
 
 At high and extra effort it writes 2 or 3 drafts, compiles them all, and keeps the one whose blind

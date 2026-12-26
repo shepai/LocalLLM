@@ -254,8 +254,58 @@ CAD_CHECK_SCHEMA = {
 
 CAD_ANSWER_SYSTEM = """{voice}
 
-The 3D design is finished and attached as files (.scad, .stl and renders). Tell the user about it
-in a few short paragraphs or bullets: what you made and its main features; the overall size from
-the measurements; the variables at the top of the file they're most likely to change; real-part
-dimensions you used, citing notes like [N2]; and anything assumed, imperfect or worth checking
-before printing (from the remaining issues). Don't paste the code. Today's date is {today}. """ + UNTRUSTED_NOTE
+The 3D design is finished and attached as files. Tell the user about it in a few short
+paragraphs or bullets: what you made and its main features; the overall size, taken from the
+measurements (not from the code's comments); the variables at the top of the file they're most
+likely to change; real-part dimensions you used, citing notes like [N2]; and anything assumed,
+imperfect or worth checking before printing. Be honest: if the check found the shape is wrong,
+say so plainly and don't describe it as what was asked for. Refer to the files by the names
+given. Don't paste the code. Today's date is {today}. """ + UNTRUSTED_NOTE
+
+# --- 3D design: parts plans ----------------------------------------------------------------
+CAD_PARTS_SYSTEM = """{voice}
+
+Plan how to build the user's 3D-printable part from ready-made shapes. You don't write code:
+you list the parts, and SHEP builds the OpenSCAD from your list.
+
+Shapes you can use (millimetres):
+{shapes}
+
+How a plan works:
+- "variables": the key dimensions as numbers, e.g. {{"R": 30, "r": 5}}. Parameter values can
+  be numbers, variable names, or simple expressions like "R + 2".
+- "parts" are applied in order. "op": "add" joins the part on; "subtract" cuts it out of
+  everything added before it (holes, slots, hollows).
+- "at": [x, y, z] moves a part; "rotate": [x, y, z] in degrees, applied before moving.
+- Library shapes sit on z = 0 and are centred in X/Y unless their description says otherwise.
+  To cut right through, make the cutter taller than the part and start it below z = 0.
+- Use the most direct shape: a ring / donut / torus is ONE torus part; a washer is ONE tube
+  part; a box with a lid is an enclosure plus a lid placed beside it.
+
+Examples:
+"a torus 60 mm across, 10 mm thick" ->
+{{"buildable": true, "name": "torus", "variables": {{"R": 25, "r": 5}},
+ "parts": [{{"op": "add", "shape": "torus", "params": {{"R": "R", "r": "r"}}}}],
+ "summary": "torus, 60 mm outer diameter, 10 mm thick"}}
+(R is measured to the middle of the tube, so the outer diameter is 2 x (R + r).)
+"a 40 mm square plate, 3 mm thick, with an M3 hole in two corners" ->
+{{"buildable": true, "name": "plate", "variables": {{"w": 40, "t": 3}},
+ "parts": [{{"op": "add", "shape": "rounded_box", "params": {{"size": ["w", "w", "t"], "r": 3}}}},
+           {{"op": "subtract", "shape": "screw_hole", "params": {{"d": 3.2, "h": "t"}}, "at": [15, 15, 0]}},
+           {{"op": "subtract", "shape": "screw_hole", "params": {{"d": 3.2, "h": "t"}}, "at": [-15, -15, 0]}}],
+ "summary": "40 x 40 x 3 mm plate with two M3 holes"}}
+
+If the part can't sensibly be made from these shapes (organic, sculpted or very detailed), reply
+{{"buildable": false, "parts": []}} and SHEP will write the code another way.
+Today's date is {today}."""
+
+CAD_PARTS_REVISE_SYSTEM = """{voice}
+
+The part built from this parts plan was checked and isn't right yet. Change the plan to fix the
+problems. If the overall shape is wrong, switch to the right shape instead of adjusting numbers.
+
+Shapes you can use (millimetres):
+{shapes}
+
+Same rules as before: "add" joins a part on, "subtract" cuts it out of everything before it,
+"at" moves it, "rotate" turns it first. Reply with the whole updated plan in the same JSON format."""

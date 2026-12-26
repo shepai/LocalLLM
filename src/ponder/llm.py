@@ -87,6 +87,7 @@ class OllamaClient:
         think: Optional[bool] = None,
         on_token: Optional[Any] = None,
         num_ctx: Optional[int] = None,
+        max_tokens: Optional[int] = None,
     ) -> ChatResponse:
         """One chat turn. With on_token, the reply streams: on_token(text, "content"|"thinking")."""
         payload: Dict[str, Any] = {
@@ -96,6 +97,8 @@ class OllamaClient:
             "keep_alive": self.keep_alive,
             "options": {"temperature": temperature, "num_ctx": num_ctx or self.num_ctx},
         }
+        if max_tokens:
+            payload["options"]["num_predict"] = max_tokens
         if schema is not None:
             payload["format"] = schema
         if think is not None and model not in self._no_think:

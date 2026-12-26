@@ -184,10 +184,7 @@ class GuiController:
                 return
             try:
                 models = lister()
-                have = self.config.model in models or f"{self.config.model}:latest" in models
-                msg = (f"Connected to Ollama · {self.config.model}" if have else
-                       f"Ollama is running, but {self.config.model} isn't pulled: ollama pull {self.config.model}")
-                self.events.put(("status", msg))
+                self.events.put(("status", f"Connected to Ollama · {len(models)} model(s) downloaded"))
             except Exception as e:
                 self.events.put(("status", f"Can't reach Ollama: {e}"))
         threading.Thread(target=work, daemon=True).start()
@@ -527,6 +524,8 @@ class GuiApp:
             if i % 2:
                 self.chat.insert("end", re.sub(r"^[\w+-]*\n", "", block).rstrip() + "\n", "code")
                 continue
+            block = re.sub(r"(?m)^#{1,6}\s+(.*)$", r"**\1**", block)       # headings -> bold
+            block = re.sub(r"(?m)^(\s*)[-*]\s+", r"\1• ", block)             # bullets
             for j, part in enumerate(re.split(r"(`[^`\n]+`)", block)):
                 if j % 2:
                     self.chat.insert("end", part.strip("`"), "code")

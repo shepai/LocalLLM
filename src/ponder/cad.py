@@ -131,7 +131,7 @@ def _messages(log: str) -> Tuple[List[str], List[str]]:
 
 
 class OpenSCAD:
-    def __init__(self, exe: Optional[str] = None, timeout: float = 180.0, image_size: int = 640):
+    def __init__(self, exe: Optional[str] = None, timeout: float = 180.0, image_size: int = 512):
         self.exe = exe or find_openscad()
         self.timeout = timeout
         self.image_size = image_size
@@ -235,6 +235,41 @@ def library_summary() -> str:
 def _calls(code: str) -> List[str]:
     own = set(re.findall(r"\bmodule\s+(\w+)", code))   # the design's own modules win
     return [n for n in library() if n not in own and re.search(rf"(?<![\w.]){n}\s*\(", code)]
+
+
+def strip_library_shadows(code: str) -> Tuple[str, List[str]]:
+    """Remove the model's own definitions of library shapes (e.g. a 'torus' that's really a
+    cylinder with a hole), so the tested library version is used. Returns (code, names removed)."""
+    lib = library()
+    removed: List[str] = []
+    out, i = code, 0
+    while True:
+        m = re.search(r"(?m)^[ \t]*module\s+(\w+)\s*\([^)]*\)\s*\{", out[i:])
+        if not m:
+            break
+        start = i + m.start()
+        if m.group(1) not in lib:
+            i = i + m.end()
+            continue
+        depth, j = 0, i + m.end() - 1
+        while j < len(out):
+            depth += {"{": 1, "}": -1}.get(out[j], 0)
+            j += 1
+            if depth == 0:
+                break
+        removed.append(m.group(1))
+        out = out[:start] + out[j:]
+        i = start
+    return out, removed
+
+
+def same_design(a: str, b: str) -> bool:
+    """True if two .scad sources differ only in comments and spacing."""
+    def norm(s: str) -> str:
+        s = re.sub(r"/\*.*?\*/", "", s, flags=re.S)
+        s = re.sub(r"//[^\n]*", "", s)
+        return re.sub(r"\s+", "", s)
+    return norm(a) == norm(b)
 
 
 def prepare_code(code: str) -> str:
