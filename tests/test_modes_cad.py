@@ -303,7 +303,7 @@ def test_design_loop(fake_openscad):
     assert "size = 41;" in scad.content
     stl = next(f for f in res.files if f.path.endswith(".stl"))
     assert stl.is_binary and read_stl(stl.data).size() == (41.0, 41.0, 41.0)   # files match the final code
-    assert llm.check_images == [3]                     # the vision model saw three of the renders...
+    assert llm.check_images == [3, 3]                  # three renders, each check (incl. the final re-check)...
     assert all("MG996R" not in p and "bracket" not in p for p in llm.describe_prompts)  # ...but not the request
     assert "qwen3-vl:8b" in {m for m, _, _ in llm.calls}
     assert res.sources and res.sources[0].title          # spec note was cited

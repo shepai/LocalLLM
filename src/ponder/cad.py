@@ -116,7 +116,30 @@ class RenderResult:
             return "did not compile"
         x, y, z = self.size
         return (f"bounding box {x:.1f} × {y:.1f} × {z:.1f} mm (X × Y × Z), "
-                f"volume {self.volume / 1000:.2f} cm³, {self.triangles:,} triangles")
+                f"volume {self.volume / 1000:.2f} cm³, {self.triangles:,} triangles. {self.shape_hint()}")
+
+    def fill(self) -> float:
+        """How much of its bounding box the part fills (0-1)."""
+        x, y, z = self.size
+        box = x * y * z
+        return self.volume / box if box > 0 else 0.0
+
+    def shape_hint(self) -> str:
+        """What the volume says about the shape. A solid box fills ~100% of its bounding box, a solid
+        cylinder ~79%, a sphere ~52%; hollow or spiky parts fill less."""
+        f = self.fill()
+        if f <= 0:
+            return ""
+        x, y, z = self.size
+        hint = f"It fills {f:.0%} of its bounding box (solid box ~100%, cylinder ~79%, sphere ~52%)"
+        lo, hi = min(x, y, z), max(x, y, z)
+        if f >= 0.9:
+            hint += ", so it is essentially a solid block: it is NOT round"
+        elif 0.74 <= f <= 0.83 and (abs(x - y) <= 0.05 * hi or abs(x - z) <= 0.05 * hi or abs(y - z) <= 0.05 * hi):
+            hint += ", like a solid cylinder"
+        elif 0.47 <= f <= 0.57 and hi - lo <= 0.05 * hi:
+            hint += ", like a solid sphere"
+        return hint + "."
 
 
 def _messages(log: str) -> Tuple[List[str], List[str]]:

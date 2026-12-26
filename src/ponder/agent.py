@@ -923,6 +923,10 @@ class Researcher:
             plan = new_plan if new_code == revised else None
             review["final_checked"] = False
             self.trace.log("design", f"compiled: {render.measurements()}")
+        if review and not review.get("final_checked") and render.images:
+            self.trace.log("design", "checking the final version")
+            review = self._check_design(question, notes_text, code, render)
+            review["final_checked"] = True
 
         return self._finish_design(original, None, standalone(code), render, start, problems, notes_text, review,
                                    name, question)
@@ -1055,6 +1059,10 @@ class Researcher:
             code, render = new_code, new_render
             review["final_checked"] = False
             self.trace.log("design", f"built: {render.measurements()}")
+        if review and not review.get("final_checked") and render.images:
+            self.trace.log("design", "checking the final version")
+            review = self._check_design(question, notes_text, code, render, lang="python")
+            review["final_checked"] = True
         return self._finish_design(original, None, code, render, start, problems, notes_text, review, name,
                                    question, lang="python")
 
@@ -1240,7 +1248,10 @@ class Researcher:
             status = ("The final version was checked and is NOT right yet." if wrong else
                       "The final version was revised to fix the check's findings but not re-checked."
                       if review and not review.get("matches") else "")
-            user = (f"Request: {question}\n\nMeasurements: {facts}\n\nResearch notes:\n{notes_text}\n\n"
+            seen = (review or {}).get("seen") or {}
+            looked = (f"\n\nWhat the finished part actually looks like (a reviewer who didn't see the request): "
+                      f"{seen.get('shape', '')}. {seen.get('description', '')}" if seen else "")
+            user = (f"Request: {question}\n\nMeasurements: {facts}{looked}\n\nResearch notes:\n{notes_text}\n\n"
                     f"Files: {', '.join(f.path for f in out) or 'none'}\n\n"
                     f"Final {_LANG[lang]}:\n```{lang}\n{code}```\n\n{status}\n"
                     + (f"(To re-run or tweak it: pip install manifold3d numpy, then python {name}.py next to "

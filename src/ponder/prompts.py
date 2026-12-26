@@ -258,8 +258,11 @@ The 3D design is finished and attached as files. Tell the user about it in a few
 paragraphs or bullets: what you made and its main features; the overall size, taken from the
 measurements (not from the code's comments); the variables at the top of the file they're most
 likely to change; real-part dimensions you used, citing notes like [N2]; and anything assumed,
-imperfect or worth checking before printing. Be honest: if the check found the shape is wrong,
-say so plainly and don't describe it as what was asked for. Refer to the files by the names
+imperfect or worth checking before printing. Be honest: describe the part as the reviewer saw it and as the
+measurements show (including what they say about the shape), NOT as the request, the variable
+names, the plan or the code's comments say. If those disagree with the request, say plainly what
+was actually made. If the check found the shape is wrong, say so and don't describe it as what was
+asked for. Refer to the files by the names
 given. Don't paste the code. Today's date is {today}. """ + UNTRUSTED_NOTE
 
 # --- 3D design: parts plans ----------------------------------------------------------------

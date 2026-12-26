@@ -226,3 +226,13 @@ def test_builtin_modes_have_mid_and_python():
     cad = modes.modes["cad"]
     assert cad.mid["model"] == "qwen2.5-coder:14b" and cad.uses("python") and cad.design_tool == "auto"
     assert "qwen2.5-coder:14b" in modes.models_to_pull("mid")
+
+
+def test_shape_hint_from_volume():
+    from ponder.cad import RenderResult
+    block = RenderResult(True, size=(100.0, 100.0, 100.0), volume=995_510.0)
+    assert "fills 100% of its bounding box" in block.measurements() and "NOT round" in block.measurements()
+    ball = RenderResult(True, size=(100.0, 100.0, 100.0), volume=523_599.0)
+    assert "like a solid sphere" in ball.shape_hint()
+    can = RenderResult(True, size=(50.0, 50.0, 80.0), volume=157_080.0)
+    assert "like a solid cylinder" in can.shape_hint()
