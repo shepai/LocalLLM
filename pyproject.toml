@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ponder-llm"
-version = "0.9.0"
+version = "0.10.0"
 description = "SHEP: a local AI assistant on Ollama with chat, 3D design (OpenSCAD), coding and research modes."
 readme = "README.md"
 requires-python = ">=3.9"

@@ -24,7 +24,7 @@ from . import __version__
 from .config import DEFAULT_EFFORT, EFFORTS, Config, DrafterSpec
 from .llm import LLMError, OllamaClient
 
-SUBCOMMANDS = ("serve", "discord", "persona", "gui", "models", "modes")
+SUBCOMMANDS = ("serve", "discord", "persona", "gui", "models", "modes", "site-page")
 
 
 # --- shared options -------------------------------------------------------------
@@ -400,19 +400,44 @@ def _cmd_serve(argv: List[str]) -> int:
     from .server import serve
     from .service import Assistant
 
-    p = argparse.ArgumentParser(prog="ponder serve", description="Run the web page and API.")
+    from .share import DEFAULT_SITE
+
+    p = argparse.ArgumentParser(
+        prog="shep serve", description="Run the web page and API, and print a SHEP address to paste into "
+        "the SHEP page on shepai.github.io.")
+    p.add_argument("--lan", action="store_true", help="also reachable from your home network (same as --host 0.0.0.0)")
+    p.add_argument("--tunnel", action="store_true",
+                   help="also get a public https address through a Cloudflare quick tunnel (needs cloudflared)")
     p.add_argument("--host", default="127.0.0.1",
                    help="127.0.0.1 = this computer only; 0.0.0.0 = your network (default %(default)s)")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--token", default=os.environ.get("PONDER_TOKEN"),
-                   help="access token visitors must enter (or set PONDER_TOKEN)")
+                   help="access key (default: made once and kept in ~/.shep/server_key; or set PONDER_TOKEN)")
+    p.add_argument("--new-key", action="store_true", help="make a new access key (old saved addresses stop working)")
+    p.add_argument("--site", default=os.environ.get("SHEP_SITE", DEFAULT_SITE),
+                   help="website whose SHEP page may connect (default %(default)s)")
+    p.add_argument("--no-site", action="store_true", help="only this server's own page may use the API")
+    p.add_argument("--allow-origin", action="append", default=[], metavar="URL",
+                   help="another site that may connect (repeatable)")
     p.add_argument("--concurrent", type=int, default=1, help="questions run at once (default 1)")
     p.add_argument("-q", "--quiet", action="store_true", help="don't log each request")
     _add_model_options(p)
     args = p.parse_args(argv)
+    if args.lan and args.host == "127.0.0.1":
+        args.host = "0.0.0.0"
     cfg = _config_from(args)
     assistant = Assistant(cfg, persona=_load_persona(cfg), max_concurrent=args.concurrent)
-    serve(assistant, args.host, args.port, args.token, args.quiet)
+    try:
+        serve(assistant, args.host, args.port, args.token, args.quiet,
+              site=None if args.no_site else args.site, origins=args.allow_origin,
+              tunnel=args.tunnel, new_key=args.new_key)
+    except OSError as e:
+        print(f"Couldn't start the server on port {args.port}: {e}. Is SHEP already running? "
+              f"Try --port {args.port + 1}.", file=sys.stderr)
+        return 1
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -479,11 +504,29 @@ def _cmd_gui(argv: List[str]) -> int:
 
 
 # --- entry point ----------------------------------------------------------------
+# --- shep site-page -------------------------------------------------------------
+def _cmd_site_page(argv: List[str]) -> int:
+    from .share import site_page
+
+    p = argparse.ArgumentParser(prog="shep site-page",
+                                description="Write the chat page for a website (like shepai.github.io/shepapp.html), "
+                                "where visitors paste their SHEP address to connect.")
+    p.add_argument("out", help="file to write, e.g. shepapp.html")
+    p.add_argument("--logo", default="assets/eyeT.png", help="logo path on the site (default %(default)s)")
+    p.add_argument("--help-page", default="shepllm.html", help="setup instructions page (default %(default)s)")
+    args = p.parse_args(argv)
+    with open(args.out, "w", encoding="utf-8", newline="\n") as f:
+        f.write(site_page(args.logo, args.help_page))
+    print(f"wrote {args.out}")
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in SUBCOMMANDS:
         return {"serve": _cmd_serve, "discord": _cmd_discord, "persona": _cmd_persona,
-                "gui": _cmd_gui, "models": _cmd_models, "modes": _cmd_modes}[argv[0]](argv[1:])
+                "gui": _cmd_gui, "models": _cmd_models, "modes": _cmd_modes,
+                "site-page": _cmd_site_page}[argv[0]](argv[1:])
     return _cmd_ask(argv)
 
 

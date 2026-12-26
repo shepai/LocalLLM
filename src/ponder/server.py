@@ -1,8 +1,13 @@
 """Web server: a chat page plus a small JSON API. Standard library only.
 
-    ponder serve --host 0.0.0.0 --port 8000
+    shep serve                 this PC; prints a SHEP address with its access key
+    shep serve --lan           also your home network
+    shep serve --tunnel        also a public https address (Cloudflare quick tunnel)
 
 Chats, settings and written files are saved in ~/.shep (or $SHEP_HOME), shared with the desktop app.
+
+Pages on other sites (by default https://shepai.github.io) may use the API from the visitor's
+browser (CORS). Whenever that's allowed, every API call needs the access key.
 
 API (send  Authorization: Bearer <token>  if a token is set)
     GET    /                        the chat page
@@ -24,6 +29,7 @@ API (send  Authorization: Bearer <token>  if a token is set)
                                        {"type": "queued", "position": n}
                                        {"type": "progress", "stage", "message", "t"}   (many; t = seconds in)
                                        {"type": "token", "text", "reset"}   (the answer as it's written)
+                                       {"type": "ping"}                     (every 15 s, keeps proxies open)
                                        {"type": "result", "answer", "sources", "files", "files_id", ...}
                                        {"type": "error", "message"}
     GET    /api/files/<id>.zip      files SHEP wrote, zipped (no token needed: the id is the key)
@@ -36,12 +42,14 @@ import binascii
 import hmac
 import json
 import sys
+import threading
 import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional, Set
 
+from . import __version__
 from .config import EFFORTS
 from .files import load_bytes, safe_relpath, zip_outputs
 from .llm import LLMError
@@ -55,6 +63,7 @@ MAX_JSON = 1_000_000           # everything that isn't /api/ask
 MAX_UPLOAD_BYTES = 25_000_000
 MAX_UPLOAD_FILES = 200
 MAX_QUESTION = 4000
+PING_SECONDS = 15.0
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -65,6 +74,34 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         if not self.server.quiet:
             sys.stderr.write(f"  [http] {self.address_string()} {fmt % args}\n")
+
+    # -- cross-site access (CORS) --------------------------------------------
+    def _allowed_origin(self) -> Optional[str]:
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        return origin if origin and origin in self.server.origins else None
+
+    def end_headers(self) -> None:
+        origin = self._allowed_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Expose-Headers", "Content-Disposition")
+            self.send_header("Vary", "Origin")
+        super().end_headers()
+
+    def do_OPTIONS(self) -> None:
+        origin = self._allowed_origin()
+        if not origin:
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        self.send_header("Access-Control-Max-Age", "600")
+        if self.headers.get("Access-Control-Request-Private-Network"):
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     # -- helpers -----------------------------------------------------------
     def _send_json(self, code: int, obj: Any) -> None:
@@ -139,6 +176,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(200, {
                 "name": a.persona.name, "creator": a.persona.creator, "model": a.config.model,
                 "auth": bool(self.server.token), "effort": a.config.effort, "efforts": list(EFFORTS),
+                "version": __version__,
                 "logo": bool(a.persona.logo_path),
                 "modes": a.describe_modes(), "default_mode": a.modes.default,
             })
@@ -274,18 +312,27 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
         gone = False
+        lock = threading.Lock()     # drafters and the pinger write from other threads
+        finished = threading.Event()
 
         def emit(obj: Dict[str, Any]) -> None:
             nonlocal gone
-            if gone:
-                return
-            try:
-                self.wfile.write((json.dumps(obj) + "\n").encode())
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                gone = True  # browser closed; the run finishes (and is saved) anyway
+            line = (json.dumps(obj) + "\n").encode()
+            with lock:
+                if gone:
+                    return
+                try:
+                    self.wfile.write(line)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    gone = True  # browser closed; the run finishes (and is saved) anyway
+
+        def ping() -> None:
+            while not finished.wait(self.server.ping_seconds):
+                emit({"type": "ping"})
 
         emit({"type": "chat", "chat_id": chat["id"]})
+        threading.Thread(target=ping, daemon=True).start()
         try:
             result = self.server.assistant.ask(
                 question,
@@ -316,33 +363,64 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as e:  # keep the server alive whatever happens
             traceback.print_exc()
             emit({"type": "error", "message": f"{type(e).__name__}: {e}"})
+        finally:
+            finished.set()
 
 
 class PonderHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, assistant: Assistant, token: Optional[str] = None, quiet: bool = False,
-                 store: Optional[ChatStore] = None):
+                 store: Optional[ChatStore] = None, origins: Iterable[str] = ()):
         super().__init__(address, _Handler)
         self.assistant = assistant
         self.token = token or None
         self.quiet = quiet
         self.store = store or ChatStore()
+        self.origins: Set[str] = {o.rstrip("/").lower() for o in origins if o}
+        self.ping_seconds = PING_SECONDS
+        if self.origins and not self.token:
+            raise ValueError("other sites may only use the API when an access key is set")
 
 
 def serve(assistant: Assistant, host: str = "127.0.0.1", port: int = 8000,
-          token: Optional[str] = None, quiet: bool = False, store: Optional[ChatStore] = None) -> None:
-    httpd = PonderHTTPServer((host, port), assistant, token, quiet, store)
-    shown = "localhost" if host in ("0.0.0.0", "::") else host
-    print(f"{assistant.persona.name} is up at http://{shown}:{httpd.server_port}  (Ctrl+C to stop)",
-          file=sys.stderr)
-    print(f"  chats and settings are saved in {httpd.store.home}", file=sys.stderr)
-    if host not in ("127.0.0.1", "localhost", "::1") and not token:
-        print("  warning: listening on the network with no token. Set PONDER_TOKEN or --token.",
-              file=sys.stderr)
+          token: Optional[str] = None, quiet: bool = False, store: Optional[ChatStore] = None,
+          site: Optional[str] = None, origins: Iterable[str] = (), tunnel: bool = False,
+          new_key: bool = False) -> None:
+    """Run the server. With a site (https://shepai.github.io by default from the CLI), pages there may
+    use it from your browser, and an access key is made (and kept in ~/.shep/server_key) if none is given."""
+    from .share import Tunnel, TunnelError, banner, lan_ip, load_key, site_origin
+
+    store = store or ChatStore()
+    allowed = [site_origin(o) for o in ([site] if site else []) + list(origins)]
+    network = host not in ("127.0.0.1", "localhost", "::1")
+    if not token and (allowed or network or tunnel):
+        token = load_key(store.home, new=new_key)
+    httpd = PonderHTTPServer((host, port), assistant, token, quiet, store, allowed)
+    name = assistant.persona.name
+    local = f"http://localhost:{httpd.server_port}"
+    lan = None
+    if network:
+        ip = lan_ip()
+        lan = f"http://{ip}:{httpd.server_port}" if ip else None
+    tun: Optional[Tunnel] = None
+    public = None
+    if tunnel:
+        print("  starting a Cloudflare tunnel for a public https address...", file=sys.stderr)
+        tun = Tunnel(httpd.server_port)
+        try:
+            public = tun.start()
+        except TunnelError as e:
+            print(f"  tunnel: {e}", file=sys.stderr)
+            tun = None
+    print(banner(name, local, token, site, lan=lan, public=public, lan_hint=not network,
+                 tunnel_hint=not tunnel), file=sys.stderr)
+    print(f"\n  chats and settings are saved in {httpd.store.home}", file=sys.stderr)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         httpd.server_close()
+        if tun:
+            tun.stop()

@@ -154,6 +154,17 @@
   textarea:focus, select:focus, input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
   #tokenbar { display: none; max-width: 820px; margin: 0 auto; padding: 10px 18px 0; gap: 8px; }
   #tokenbar input { flex: 1; }
+  #bell { padding: 3px 8px; font-size: 15px; line-height: 1; }
+  #bell.on { border-color: var(--accent); }
+  #connbtn { font-size: 12px; padding: 3px 8px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #connect input { width: 100%; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+  #connect p { font-size: 14px; margin: 0 0 10px; }
+  #connect details { font-size: 13px; color: var(--muted); margin-top: 12px; }
+  #connect details li { margin: 4px 0; }
+  #connect code { background: var(--code); padding: 1px 5px; border-radius: 4px; }
+  #connectmsg { font-size: 14px; margin-top: 8px; min-height: 1em; white-space: pre-line; }
+  #connectmsg.ok { color: var(--muted); }
+  .dlg-foot a { margin-right: auto; align-self: center; font-size: 14px; color: var(--link); }
 
   /* ---- settings dialog ---- */
   dialog {
@@ -199,6 +210,7 @@
     <nav id="chatlist"><div id="nochats">No saved chats yet.</div></nav>
     <div class="side-foot">
       <span class="sub" id="savedin"></span>
+      <button id="connbtn" type="button" title="Change which SHEP server this page uses" hidden>⇄ Connect</button>
       <button id="opensettings" type="button" title="Settings">⚙ Settings</button>
     </div>
   </aside>
@@ -209,6 +221,7 @@
       <img class="eye" id="eye" src="logo.png" alt="" onerror="this.style.display='none'">
       <h1 id="chattitle">New chat</h1>
       <span class="tier" id="tier"></span>
+      <button id="bell" type="button" title="Notify me when an answer is ready">🔕</button>
       <select id="mode" title="Chat mode" aria-label="Chat mode"></select>
     </header>
 
@@ -244,6 +257,30 @@
 </div>
 
 <dialog id="zoom"><img alt="" id="zoomimg"></dialog>
+<dialog id="connect">
+  <form class="dlg" id="connectform">
+    <h2>Connect to your SHEP</h2>
+    <p>Run <code>shep serve</code> on the PC with your models, then paste the address it prints.
+      It's remembered in this browser, so you only do this once.</p>
+    <input id="addr" type="text" placeholder="http://localhost:8000/#key=…" autocomplete="off" spellcheck="false" aria-label="SHEP address">
+    <div id="connectmsg"></div>
+    <details>
+      <summary>Can't connect?</summary>
+      <ul>
+        <li>Check the terminal running <code>shep serve</code> is still open.</li>
+        <li>Chrome and Edge ask to let this site reach devices on your network. Click <b>Allow</b>.</li>
+        <li>Firefox and Safari only reach <code>http://localhost</code> on the same PC. From a phone,
+          another network, Firefox or Safari, run <code>shep serve --tunnel</code> and use its https address.</li>
+        <li>Tunnel addresses change each time the tunnel starts: copy the new one.</li>
+      </ul>
+    </details>
+  </form>
+  <div class="dlg-foot">
+    <a id="setuplink" href="#" hidden>Setup instructions</a>
+    <button type="button" id="cancelconnect">Cancel</button>
+    <button type="button" class="primary" id="doconnect">Connect</button>
+  </div>
+</dialog>
 <dialog id="settings">
   <form method="dialog" class="dlg" id="settingsform">
     <h2>Settings</h2>
@@ -284,8 +321,62 @@
 
   const local = {
     get(k) { try { return localStorage.getItem(k) || ""; } catch { return ""; } },
-    set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+    set(k, v) { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); } catch {} },
   };
+  const cookie = {
+    get(k) { const m = document.cookie.match(new RegExp("(?:^|; )" + k + "=([^;]*)")); return m ? decodeURIComponent(m[1]) : ""; },
+    set(k, v) { document.cookie = `${k}=${encodeURIComponent(v || "")}; Max-Age=${v ? 31536000 : 0}; Path=/; SameSite=Lax` +
+      (location.protocol === "https:" ? "; Secure" : ""); },
+  };
+
+  // ---------- which server ----------
+  // Served by `shep serve` itself: talk to the same server. On another site (shepai.github.io sets
+  // window.SHEP_REMOTE before this script): talk to the address the visitor pasted. The address is kept
+  // in a cookie; its key in localStorage, so it isn't sent to the website with every page load.
+  const REMOTE = window.SHEP_REMOTE || null;
+  const LOGO = (REMOTE && REMOTE.logo) || "logo.png";
+  let BASE = "";
+  function parseAddress(s) {
+    s = String(s || "").trim();
+    if (!s) throw new Error("Paste the address that `shep serve` printed.");
+    if (!/^https?:\/\//i.test(s)) s = "http://" + s;
+    let u;
+    try { u = new URL(s); } catch { throw new Error("That doesn't look like an address. It should start with http:// or https://"); }
+    const key = new URLSearchParams(u.hash.slice(1)).get("key") || u.searchParams.get("key") || "";
+    const path = u.pathname.replace(/index\.html$/, "").replace(/\/*$/, "/");
+    return { base: u.origin + path, key };
+  }
+  function addressSpace(url) {
+    // Chrome's Local Network Access: an https page may reach http:// devices at home once you allow it
+    let u; try { u = new URL(url, location.href); } catch { return null; }
+    if (u.protocol !== "http:" || u.origin === location.origin) return null;
+    const h = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    if (h === "localhost" || h.endsWith(".localhost") || /^127\./.test(h) || h === "::1") return "loopback";
+    if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(h) || h.endsWith(".local") || /^f[cd]|^fe80/.test(h)) return "local";
+    return null;
+  }
+  function fetchAny(url, opts = {}) {
+    const space = addressSpace(url);
+    return fetch(url, space ? { ...opts, targetAddressSpace: space } : opts);
+  }
+  const net = (path, opts = {}) => fetchAny(BASE + path, opts);
+  const shortHost = (base) => { try { return new URL(base).host; } catch { return base; } };
+  function useServer(base, key) {
+    BASE = base;
+    if (REMOTE) { cookie.set("shep_server", base); local.set("ponder-token", key); }
+    else if (key) local.set("ponder-token", key);
+  }
+  // an address in the link: #key=... (this server's page) or #connect=<address> (the website)
+  (() => {
+    const h = new URLSearchParams(location.hash.slice(1));
+    let used = false;
+    if (REMOTE && h.get("connect")) { try { const a = parseAddress(h.get("connect")); useServer(a.base, a.key); used = true; } catch {} }
+    else if (!REMOTE && h.get("key")) { local.set("ponder-token", h.get("key")); used = true; }
+    if (used) history.replaceState(null, "", location.pathname + location.search);
+    if (REMOTE && !used && cookie.get("shep_server")) BASE = cookie.get("shep_server");
+  })();
+  document.querySelectorAll('img[src="logo.png"]').forEach(i => i.src = LOGO);
+  document.querySelector('link[rel="icon"]').href = LOGO;
 
   // ---------- theme (mirror of ponder/theme.py) ----------
   const LIGHT = { bg: "#f6f5f2", panel: "#ffffff", text: "#1d1d1b", muted: "#6b6a66", line: "#e3e1db",
@@ -340,9 +431,17 @@
     if (token) h["Authorization"] = "Bearer " + token;
     return h;
   }
+  function needKey(msg) {
+    if (REMOTE) showConnect(msg);
+    else $("tokenbar").style.display = "flex";
+  }
   async function api(path, opts = {}) {
-    const resp = await fetch(path, { ...opts, headers: headers(!!opts.body) });
-    if (resp.status === 401) { $("tokenbar").style.display = "flex"; throw new Error("This server needs an access token. Enter it below."); }
+    const resp = await net(path, { ...opts, headers: headers(!!opts.body) });
+    if (resp.status === 401) {
+      needKey("The key in this address is wrong or old. Copy the address `shep serve` prints now.");
+      throw new Error(REMOTE ? "SHEP didn't accept the key. Connect again with the address it prints."
+        : "This server needs an access token. Enter it below.");
+    }
     if (!resp.ok) { const e = await resp.json().catch(() => ({})); throw new Error(e.error || `Server error ${resp.status}`); }
     return resp.json();
   }
@@ -390,7 +489,7 @@
   const fmtTook = (secs) => { secs = Math.round(secs || 0); return secs >= 60 ? `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, "0")}s` : `${secs}s`; };
   function scrollDown() { scroller.scrollTop = scroller.scrollHeight; }
   function showEmpty(title = "Ask me anything", sub = "I'll research it, cross-check the sources, and cite them. Attach files, or let me write some.") {
-    log.innerHTML = `<div class="empty" id="empty"><img src="logo.png" alt="" onerror="this.remove()"><h2>${esc(title)}</h2><div>${esc(sub)}</div></div>`;
+    log.innerHTML = `<div class="empty" id="empty"><img src="${esc(LOGO)}" alt="" onerror="this.remove()"><h2>${esc(title)}</h2><div>${esc(sub)}</div></div>`;
   }
   function addMessage(role) {
     $("empty")?.remove();
@@ -424,7 +523,7 @@
   }
   function renderOutFiles(b, files, filesId, problems) {
     if (!files || !files.length || !filesId) return;
-    const base = `api/files/${encodeURIComponent(filesId)}`;
+    const base = `${BASE}api/files/${encodeURIComponent(filesId)}`;
     const link = (f) => `${base}/${f.path.split("/").map(encodeURIComponent).join("/")}`;
     const images = files.filter(f => f.kind === "image" || /\.(png|jpe?g)$/i.test(f.path));
     const model = files.find(f => f.kind === "model" || /\.stl$/i.test(f.path));
@@ -463,7 +562,7 @@
       const code = d.querySelector("code");
       if (!d.open || code.dataset.loaded || code.textContent !== "Loading…") return;
       code.dataset.loaded = "1";
-      try { const r = await fetch(d.dataset.link); code.textContent = r.ok ? (await r.text()).slice(0, 20000) : "(no longer available)"; }
+      try { const r = await fetchAny(d.dataset.link); code.textContent = r.ok ? (await r.text()).slice(0, 20000) : "(no longer available)"; }
       catch { code.textContent = "(couldn't load)"; }
     }));
     b.appendChild(box);
@@ -552,7 +651,7 @@
       gl.uniform3fv(gl.getUniformLocation(prog, "col"), col);
       gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
     }
-    fetch(url).then(r => { if (!r.ok) throw new Error(); return r.arrayBuffer(); }).then(buf => {
+    fetchAny(url).then(r => { if (!r.ok) throw new Error(); return r.arrayBuffer(); }).then(buf => {
       const { pos, nor } = parseSTL(buf);
       if (!pos.length) throw new Error();
       const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
@@ -714,24 +813,143 @@
 
   // ---------- startup ----------
   function setBusy(on) { busy = on; send.disabled = on; eye.classList.toggle("busy", on); }
-  fetch("api/info").then(r => r.json()).then(info => {
+  function unreachable(base) {
+    const host = shortHost(base), space = addressSpace(base);
+    const lines = [`Couldn't reach SHEP at ${host}. Is \`shep serve\` still running?`];
+    if (space) lines.push("If your browser asked about devices on your network, choose Allow and try again. " +
+      "Firefox and Safari block this: use `shep serve --tunnel` and its https address.");
+    if (/trycloudflare\.com$/i.test(host)) lines.push("Tunnel addresses change every time it starts: copy the new one.");
+    return lines.join("\n");
+  }
+  async function start() {
+    if (REMOTE && !BASE) {
+      $("sub").textContent = "not connected"; $("mode").style.display = "none";
+      showEmpty("Connect to your SHEP", "Run shep serve on your PC, then paste the address it prints.");
+      return showConnect();
+    }
+    $("sub").textContent = "connecting…";
+    let info;
+    try {
+      const r = await net("api/info");
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      info = await r.json();
+      if (!info || !Array.isArray(info.modes)) throw new Error("that address isn't a SHEP server");
+    } catch (e) {
+      $("sub").textContent = "can't reach the server";
+      if (REMOTE) { showEmpty("Not connected", `Couldn't reach ${shortHost(BASE)}.`); showConnect(e instanceof TypeError ? unreachable(BASE) : `${shortHost(BASE)}: ${e.message}`); }
+      return false;
+    }
     botName = info.name || "SHEP";
     document.title = botName;
     $("name").textContent = botName;
     q.placeholder = `Message ${botName}…`;
     $("wantlabel").textContent = `${botName} can write files`;
     $("sub").textContent = `${info.model}${info.creator ? " · by " + info.creator : ""}`;
-    if (!info.logo) document.querySelectorAll("img").forEach(i => i.style.display = "none");
-    if (info.auth && !local.get("ponder-token")) $("tokenbar").style.display = "flex";
+    if (!info.logo && !REMOTE) document.querySelectorAll("img").forEach(i => i.style.display = "none");
+    if (REMOTE) { $("connbtn").hidden = false; $("connbtn").textContent = "⇄ " + shortHost(BASE); $("connbtn").title = "Connected to " + BASE + " · click to change"; }
     setupModes(info);
+    if (info.auth && !local.get("ponder-token")) { needKey("This address has no key. Paste the whole address, including the #key=… part."); return false; }
+    try { await api("api/chats"); } catch { return false; }
+    showEmpty();
     loadSettings(); loadChats();
-  }).catch(() => { $("sub").textContent = "can't reach the server"; });
+    return true;
+  }
+
+  // ---------- connect dialog (website only) ----------
+  function showConnect(msg) {
+    if (!REMOTE) return;
+    const m = $("connectmsg");
+    m.className = msg ? "error" : ""; m.textContent = msg || "";
+    if (!$("addr").value && BASE) $("addr").value = BASE;
+    if (REMOTE.help) { $("setuplink").hidden = false; $("setuplink").href = REMOTE.help; }
+    if (!$("connect").open) $("connect").showModal();
+    $("addr").focus();
+  }
+  $("connbtn").onclick = () => { $("addr").value = ""; showConnect(); };
+  $("cancelconnect").onclick = () => $("connect").close();
+  $("connectform").addEventListener("submit", (e) => { e.preventDefault(); $("doconnect").click(); });
+  $("doconnect").onclick = async () => {
+    let a;
+    try { a = parseAddress($("addr").value); } catch (e) { return showConnect(e.message); }
+    if (!a.key) return showConnect("That address has no key. Copy the whole line, including the #key=… part.");
+    $("connectmsg").className = "ok"; $("connectmsg").textContent = `Connecting to ${shortHost(a.base)}…`;
+    $("doconnect").disabled = true;
+    useServer(a.base, a.key);
+    chatId = null;
+    try {
+      if (await start()) { $("connect").close(); $("addr").value = ""; }
+      else if ($("connect").open && !$("connectmsg").textContent.trim()) showConnect("Couldn't connect.");
+    } finally { $("doconnect").disabled = false; }
+  };
+  $("connbtn").hidden = !REMOTE;
   $("savetoken").onclick = () => {
     local.set("ponder-token", $("token").value.trim());
     $("tokenbar").style.display = "none";
     loadSettings(); loadChats();
   };
   showEmpty();
+  start();
+
+  // ---------- notifications ----------
+  const canNotify = "Notification" in window && window.isSecureContext;
+  let notifyOn = canNotify && local.get("shep-notify") === "1" && Notification.permission === "granted";
+  function paintBell() {
+    $("bell").textContent = notifyOn ? "🔔" : "🔕";
+    $("bell").classList.toggle("on", notifyOn);
+    $("bell").title = !canNotify ? "This browser can't show notifications here"
+      : notifyOn ? "You'll get a notification when an answer is ready (click to turn off)"
+      : "Notify me when an answer is ready";
+  }
+  paintBell();
+  $("bell").onclick = async () => {
+    if (!canNotify) return alertInline("Notifications need a secure page (https:// or http://localhost) in a browser that supports them.");
+    if (notifyOn) { notifyOn = false; local.set("shep-notify", ""); return paintBell(); }
+    const perm = Notification.permission === "default" ? await Notification.requestPermission() : Notification.permission;
+    if (perm !== "granted") { alertInline("Notifications are blocked for this site. Allow them in the browser's site settings (the icon left of the address)."); return; }
+    notifyOn = true; local.set("shep-notify", "1"); paintBell();
+    try { new Notification(`${botName} notifications are on`, { body: "You'll hear from me when an answer is ready.", icon: LOGO, silent: true }); } catch {}
+  };
+  let unseen = 0;
+  const baseTitle = () => botName;
+  window.addEventListener("focus", () => { unseen = 0; document.title = baseTitle(); });
+  function announce(title, body, id) {
+    const away = document.hidden || !document.hasFocus();
+    if (away) { unseen++; document.title = `(${unseen}) ${title}`; }
+    if (!notifyOn || !away) return;
+    try {
+      const n = new Notification(title, { body: body.slice(0, 180), icon: LOGO, tag: id || undefined });
+      n.onclick = () => { window.focus(); n.close(); if (id && id !== chatId) openChat(id); };
+    } catch {}
+  }
+  const plain = (s) => String(s || "").replace(/```[\s\S]*?```/g, "[code]").replace(/[#*_`>\[\]]/g, "").replace(/\s+/g, " ").trim();
+
+  // ---------- lost connection: the run carries on and is saved, so wait for it ----------
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const answered = (chat, question) => {
+    const m = chat.messages, n = m.length;
+    return n >= 2 && m[n - 1].role === "assistant" && m[n - 2].role === "user" && m[n - 2].content === question;
+  };
+  async function waitForAnswer(id, question, b) {
+    const bubble = b.querySelector(".bubble");
+    bubble.innerHTML = `<div class="status">Lost the connection, but ${esc(botName)} carries on working. The answer will appear here when it's ready…</div>`;
+    let base = -1;
+    for (let i = 0; i < 720; i++) {          // up to an hour
+      let chat = null;
+      try { chat = await api(`api/chats/${encodeURIComponent(id)}`); } catch {}
+      if (chat) {
+        if (base < 0) { base = chat.messages.length; if (i === 0 && answered(chat, question)) base -= 2; }
+        if (chat.messages.length > base && answered(chat, question)) {
+          const last = chat.messages[chat.messages.length - 1];
+          if (chatId === id) { b.remove(); renderBot(last); scrollDown(); }
+          announce(`${botName} has answered`, `${question}\n${plain(last.content)}`, id);
+          loadChats();
+          return;
+        }
+      }
+      await sleep(5000);
+    }
+    bubble.innerHTML = `<div class="error">Still no answer after an hour. Check the terminal running shep serve.</div>`;
+  }
 
   // ---------- attachments ----------
   const SKIP = /(^|\/)(\.[^/]*|node_modules|__pycache__|venv|dist|build)(\/|$)/;
@@ -807,22 +1025,25 @@
     steps.className = "steps";
     steps.innerHTML = `<summary>How I worked this out</summary><ol></ol>`;
     const stepList = steps.querySelector("ol");
+    let streamed = false, lost = null;
     scrollDown();
 
     try {
       if (sending.length) bubble.innerHTML = `<div class="status">Uploading ${sending.length} file${sending.length > 1 ? "s" : ""}…</div>`;
       const files = await Promise.all(sending.map(async s => ({ name: s.name, data: await toB64(s.file) })));
-      const resp = await fetch("api/ask", {
+      const resp = await net("api/ask", {
         method: "POST", headers: headers(), body: JSON.stringify({
           question, chat_id: chatId, effort: $("effort").value, files, output: $("wantfiles").checked,
           mode: $("mode").value || undefined,
         }),
       });
       if (resp.status === 401) {
-        $("tokenbar").style.display = "flex";
-        throw new Error("This server needs an access token. Enter it below and ask again.");
+        needKey("SHEP didn't accept the key. Paste the address it prints now.");
+        throw new Error(REMOTE ? "SHEP didn't accept the key. Connect again, then ask again."
+          : "This server needs an access token. Enter it below and ask again.");
       }
       if (!resp.ok) { const err = await resp.json().catch(() => ({})); throw new Error(err.error || `Server error ${resp.status}`); }
+      streamed = true;
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buf = "", done = false, finished = false, live = null;
@@ -836,6 +1057,7 @@
           buf = buf.slice(nl + 1);
           if (!line) continue;
           const ev = JSON.parse(line);
+          if (ev.type === "ping") continue;
           if (ev.type === "chat") {
             if (chatId !== ev.chat_id) { chatId = ev.chat_id; $("chattitle").textContent = question.slice(0, 60); loadChats(); }
           } else if (ev.type === "queued") {
@@ -873,6 +1095,7 @@
             renderBib(b, ev.bibtex);
             steps.querySelector("summary").textContent = `How I worked this out · ${ev.effort} effort · ${fmtTook(ev.elapsed)}`;
             if (stepList.children.length) b.appendChild(steps);
+            announce(`${botName} has answered`, `${question}\n${plain(ev.answer)}`, ev.chat_id || chatId);
             loadChats();
           } else if (ev.type === "error") {
             throw new Error(ev.message);
@@ -880,14 +1103,20 @@
           scrollDown();
         }
       }
-      if (!finished) throw new Error("The connection closed before an answer arrived.");
+      if (!finished) throw new TypeError("The connection closed before an answer arrived.");
     } catch (e) {
-      bubble.innerHTML = `<div class="error">${esc(e.message || String(e))}</div>`;
+      if (e instanceof TypeError && chatId && streamed) { lost = chatId; }
+      else {
+        bubble.innerHTML = `<div class="error">${esc(e.message || String(e))}</div>`;
+        if (e instanceof TypeError && REMOTE) bubble.insertAdjacentHTML("beforeend", `<div class="muted">${esc(unreachable(BASE))}</div>`);
+        announce(`${botName} hit a problem`, e.message || String(e), chatId);
+      }
     } finally {
       setBusy(false);
       scrollDown();
       q.focus();
     }
+    if (lost) waitForAnswer(lost, question, b);
   }
 
   $("form").addEventListener("submit", (e) => {

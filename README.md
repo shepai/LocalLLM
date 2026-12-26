@@ -253,24 +253,53 @@ shep --trace run.json "..."     # save every step and every prompt/response for 
 shep -v "..."                   # list every step (default: one status line, then the answer streams)
 ```
 
-## 2. Web page
+## 2. Web page, and SHEP on shepai.github.io
 
 ```bash
-shep serve                                  # this computer only: http://localhost:8000
-PONDER_TOKEN=pick-a-long-secret shep serve --host 0.0.0.0     # whole home network
+shep serve            # this PC
+shep serve --lan      # ...and your home network
+shep serve --tunnel   # ...and a public https address (phone on mobile data, Firefox, Safari)
 ```
 
-Open `http://<pc-name-or-ip>:8000` on any device. The page shows SHEP's progress live, renders the
-answer with clickable citations, and keeps the conversation so follow-up questions work. Use
-**+ Files** / **+ Folder** (or drag files onto the page) to attach up to 25 MB. Tick
-**SHEP can write files** to get a download box with each file (previewable) and a zip of everything.
-Download links last an hour. With a
-token set, the page asks for it once and remembers it.
+`shep serve` prints a **SHEP address**: the server's address with an access key on the end.
 
-**Reaching it from outside your home:** don't open a port on your router. Use
-[Tailscale](https://tailscale.com) (install it on the PC and your phone or laptop, then browse to the
-PC's Tailscale address) or a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/).
-Keep `PONDER_TOKEN` set either way.
+```
+  Your SHEP address. Paste it into https://shepai.github.io/shepapp.html
+      http://localhost:8000/#key=rkRtoxg3xhIJhirS1IS7fbtm
+  ...or click:  https://shepai.github.io/shepapp.html#connect=http%3A%2F%2Flocalhost...
+```
+
+Paste it into **Try SHEP** on [shepai.github.io](https://shepai.github.io/shepllm.html) (or click the
+second link), and that page becomes your chat window: the same chats, modes, files, renders and 3D
+viewer as the page the server hosts itself. The browser remembers the address (in a cookie, with
+the key kept in local storage so it's never sent to the website), so you only paste it once. The
+key is made once and kept in `~/.shep/server_key`, so the address stays the same between restarts.
+`--new-key` makes a new one, which logs everything else out.
+
+Your questions go straight from your browser to your PC. Nothing passes through the website.
+
+Opening the address itself (`http://localhost:8000/#key=...`) gives the same page, served by SHEP.
+
+- **Chrome and Edge** ask once to let the site reach devices on your network: click **Allow**.
+  They can then use both the `localhost` and the `--lan` addresses.
+- **Firefox and Safari** block http:// addresses on your network from an https page. Use
+  `--tunnel` there. Firefox can reach `http://localhost` on the same PC.
+- `--tunnel` runs a free [Cloudflare quick tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/)
+  (no account; install with `winget install --id Cloudflare.cloudflared` and open a new terminal).
+  The https address works from anywhere, and it changes each time the tunnel starts. Anyone without
+  the key gets nothing.
+
+Click **🔔** at the top of the chat to get a browser notification when an answer is ready while
+you're in another tab or window. If the connection drops mid-answer (laptop sleeps, tunnel
+hiccups), SHEP keeps working and saves the answer, and the page shows it as soon as it's saved.
+
+The page shows SHEP's progress live, renders the answer with clickable citations, and keeps the
+conversation so follow-up questions work. Use **+ Files** / **+ Folder** (or drag files onto the
+page) to attach up to 25 MB. Tick **SHEP can write files** to get a download box with each file
+(previewable) and a zip of everything.
+
+Other sites can be allowed with `--allow-origin https://example.com`; `--no-site` turns the
+website off; `--site` points it at a different copy of the page (`SHEP_SITE`).
 
 API, if you want to build your own front end:
 
@@ -283,7 +312,8 @@ GET/POST /api/settings · GET/POST /api/chats · GET/POST/DELETE /api/chats/<id>
 (send "chat_id" with /api/ask to continue a saved chat; see server.py for details)
                 Authorization: Bearer <token>
 → newline-delimited JSON: {"type":"queued"} … {"type":"progress",...} … {"type":"result","answer","sources",...}
-GET  /api/info  → {"name","creator","model","auth"}
+GET  /api/info  → {"name","creator","model","auth","modes",...}   (no key needed)
+The stream sends {"type":"ping"} every 15 s so proxies and tunnels keep it open.
 ```
 
 Questions from several people are queued and run one at a time (`--concurrent 2` if your GPU can
@@ -384,7 +414,9 @@ If you use several different models, Ollama swaps them in and out of VRAM. Set
 
 Downloaded pages are only ever read as text. They reach the model inside `<source>` tags with an
 instruction to treat them as data, and local or private network addresses are never fetched. The web
-server checks the token in constant time, limits request sizes, and serves nothing but the page and the API.
+server checks the token in constant time, limits request sizes, and serves nothing but the page and the API. Other
+websites can't use your SHEP from a visitor's browser, except shepai.github.io (or what you pass to
+`--site` / `--allow-origin`), and then only with the key.
 
 ## Layout
 
@@ -396,6 +428,7 @@ src/ponder/
   personas/shep/   the built-in SHEP persona
   service.py       shared front door with a queue (used by the server and the bot)
   server.py        web server + API (standard library only)
+  share.py         SHEP addresses, the access key, home-network address, Cloudflare tunnel
   web/index.html   the chat page
   files.py         reading attachments, parsing and safely writing output files
   store.py         saved chats, settings and written files (~/.shep)
