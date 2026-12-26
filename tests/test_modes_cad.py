@@ -248,6 +248,8 @@ class CadLLM(FakeLLM):
         super().__init__(**kw)
         self.checks = 0
         self.check_images = []
+        self.describe_prompts = []
+        self.picks = 0
 
     def chat(self, model, messages, **kw):
         system, user = messages[0]["content"], messages[-1]["content"]
@@ -265,9 +267,16 @@ class CadLLM(FakeLLM):
         if "fails to compile" in system:
             assert "Parser error" in user
             return ChatResponse("```openscad\nsize = 20;\ncube(size);\n```")
+        if "You are shown rendered views" in system:
+            self.check_images.append(len(messages[1].get("images", [])))
+            self.describe_prompts.append(user)
+            return ChatResponse(json.dumps({"shape": "cube", "description": "a plain solid cube", "features": [], "defects": []}))
+        if "choose the best of several" in system:
+            self.picks += 1
+            return ChatResponse(json.dumps({"best": 2, "reason": "closest"}))
         if "check a 3D-printable part" in system:
             self.checks += 1
-            self.check_images.append(len(messages[1].get("images", [])))
+            assert "WITHOUT knowing what was asked" in user and "plain solid cube" in user
             if self.checks == 1:
                 return ChatResponse(json.dumps({"matches": False, "problems": ["Too small: make it 41 mm to fit the servo"], "summary": "small"}))
             return ChatResponse(json.dumps({"matches": True, "problems": [], "summary": "good"}))
@@ -292,7 +301,8 @@ def test_design_loop(fake_openscad):
     assert "size = 41;" in scad.content
     stl = next(f for f in res.files if f.path.endswith(".stl"))
     assert stl.is_binary and read_stl(stl.data).size() == (41.0, 41.0, 41.0)   # files match the final code
-    assert llm.check_images == [4]                     # the vision model saw the four renders
+    assert llm.check_images == [4]                     # the vision model saw the four renders...
+    assert all("MG996R" not in p and "bracket" not in p for p in llm.describe_prompts)  # ...but not the request
     assert "qwen3-vl:8b" in {m for m, _, _ in llm.calls}
     assert res.sources and res.sources[0].title          # spec note was cited
     assert any(s == "design" and "compile error" in m for s, m in events)
@@ -302,8 +312,45 @@ def test_design_loop(fake_openscad):
 def test_design_more_checks_at_high_effort(fake_openscad):
     llm = CadLLM()
     a = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher(), openscad=fake_openscad)
-    res = a.ask("Design a bracket for an MG996R servo", mode="cad", effort="high")
+    events = []
+    res = a.ask("Design a bracket for an MG996R servo", mode="cad", effort="high",
+                on_event=lambda s, m, d: events.append((s, m)))
     assert llm.checks == 2 and res.review.get("matches") is True
+    assert llm.picks == 1 and any("picked draft 2 of 2" in m for _, m in events)   # two drafts competed
+    assert any("draft 2 of 2" in m for _, m in events)
+
+
+def test_shape_library():
+    from ponder.cad import library, prepare_code, standalone
+    lib = library()
+    assert {"torus", "tube", "enclosure", "lid", "hex_nut", "screw_hole", "standoff"} <= set(lib)
+    assert "rotate_extrude" in lib["torus"].code and "Ring / donut" in lib["torus"].doc
+    code = "torus(R = 30, r = 8);\ntranslate([90, 0, 0]) standoff(8, 3, 10);"
+    assert prepare_code(code).startswith("use <shep_shapes.scad>")
+    assert prepare_code("cube(10);") == "cube(10);"
+    out = standalone("use <shep_shapes.scad>\n" + code)
+    assert "use <" not in out
+    mods = [l.split("(")[0] for l in out.splitlines() if l.startswith("module ")]
+    assert mods == ["module torus", "module standoff", "module tube"]   # tube comes in via standoff
+    own = "module torus(a) { cube(a); }\ntorus(5);"
+    assert standalone(own).count("module torus") == 1                  # the design's own module wins
+    for m in lib.values():                                             # every module is balanced
+        assert m.code.count("{") == m.code.count("}") and m.code.count("(") == m.code.count(")")
+
+
+def test_render_has_library_available(tmp_path):
+    import stat as _stat
+    script = tmp_path / "openscad"
+    script.write_text("#!" + sys.executable + "\n"
+                      "import os, sys\n"
+                      "src = open('model.scad').read()\n"
+                      "assert src.startswith('use <shep_shapes.scad>'), src[:40]\n"
+                      "assert os.path.exists('shep_shapes.scad')\n"
+                      "out = sys.argv[sys.argv.index('-o') + 1]\n"
+                      "open(out, 'w').write('solid x\\nfacet normal 0 0 0\\nouter loop\\nvertex 0 0 0\\nvertex 1 0 0\\nvertex 0 1 0\\nendloop\\nendfacet\\nendsolid x\\n') if out.endswith('.stl') else open(out, 'wb').write(b'PNG')\n")
+    script.chmod(script.stat().st_mode | _stat.S_IEXEC)
+    r = OpenSCAD(str(script)).render("torus(20, 5);")
+    assert r.ok, r.errors
 
 
 def test_design_without_openscad():

@@ -150,8 +150,22 @@ must fit (e.g. "MG996R servo dimensions", "608 bearing dimensions", "M3 heat ins
 needs nothing looked up, return no subquestions. Use at most {max_queries} queries.
 Today's date is {today}."""
 
+CAD_LIBRARY = """SHEP's tested shape library is available with  use <shep_shapes.scad>
+Prefer these over building the same geometry yourself, and combine them with union(),
+difference(), translate() and rotate():
+{library}
+
+Get the basic shape right first:
+- ring, donut, torus, O-ring, bangle -> torus(R, r). (A cylinder with a hole is a washer, NOT a torus.)
+- washer, pipe, spacer, sleeve, bushing -> tube(od, id, h)
+- box, case, enclosure -> enclosure() and lid(); rounded block -> rounded_box() or rounded_cube()
+- dome, bowl, half sphere -> dome(); pill -> capsule(); nut -> hex_nut(); bracket -> l_bracket()
+- screw holes -> difference() {{ part(); translate([x, y, 0]) screw_hole(...); }}
+- anything round in profile (vase, knob, wheel, bottle) -> rotate_extrude() of a 2D profile
+- Start the code with a comment naming the shape and how it's built, e.g. // torus: torus(R = 30, r = 8)"""
+
 CAD_RULES = """OpenSCAD rules:
-- One complete, self-contained .scad file using only built-in OpenSCAD (no libraries unless their
+- One .scad file using built-in OpenSCAD plus SHEP's shape library (no other libraries unless their
   files are attached). Millimetres throughout.
 - Key dimensions as named variables at the top, with short comments; build it from modules.
 - The part sits on the build plate: z >= 0, roughly centred on the origin, printable without
@@ -163,6 +177,9 @@ CAD_RULES = """OpenSCAD rules:
 CAD_WRITE_SYSTEM = """{voice}
 
 Write the OpenSCAD design for the user's request.
+
+""" + CAD_LIBRARY + """
+
 """ + CAD_RULES + """
 Reply with the code in a single ```openscad block and nothing else.
 Today's date is {today}."""
@@ -170,22 +187,60 @@ Today's date is {today}."""
 CAD_FIX_SYSTEM = """{voice}
 
 This OpenSCAD code fails to compile. Fix the errors without changing what the design does.
+
+""" + CAD_LIBRARY + """
+
 """ + CAD_RULES + """
 Reply with the whole corrected file in a single ```openscad block and nothing else."""
 
 CAD_REVISE_SYSTEM = """{voice}
 
 Improve this OpenSCAD design so it fixes the problems found when the renders were checked. Keep
-everything that already works.
+everything that already works. If the overall shape is wrong, rebuild it with the right shape
+from the library rather than patching it.
+
+""" + CAD_LIBRARY + """
+
 """ + CAD_RULES + """
 Reply with the whole updated file in a single ```openscad block and nothing else."""
 
-CAD_CHECK_SYSTEM = """You check a 3D-printable part against what the user asked for. You get rendered
-views of it (iso, front, right and top), its exact measurements, and its OpenSCAD code. Compare
-them with the request and any specs. Report concrete, fixable problems only: missing or extra
-features, wrong sizes or proportions (use the measurements), parts that float or don't connect,
-holes or slots in the wrong place or size, wrong orientation, or features that won't print. Set
-"matches" to true only if it does what was asked. Each problem must say what to change."""
+CAD_DESCRIBE_SYSTEM = """You are shown rendered views (iso, front, right, top) of one 3D-printable object,
+and its measured size. You have NOT been told what it is meant to be, so don't guess its purpose:
+describe only what you can actually see. Give the closest common shape name (e.g. torus/ring,
+cylinder, tube/washer, box, sphere, cone, dome, L-bracket, plate), its main features, any holes
+or openings, and anything that looks wrong: gaps, floating or disconnected pieces, missing faces,
+parts poking through each other. Be literal and specific."""
+
+CAD_DESCRIBE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "shape": {"type": "string"},
+        "description": {"type": "string"},
+        "features": {"type": "array", "items": {"type": "string"}},
+        "defects": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["shape", "description"],
+}
+
+CAD_CHECK_SYSTEM = """You check a 3D-printable part against what the user asked for. A reviewer who had
+NOT seen the request looked at the renders and described what they saw; you also get the exact
+measurements and the OpenSCAD code. Decide whether the part is what was asked for. Trust the
+reviewer's description over the code and its comments: if the request is a torus and the reviewer
+sees a cylinder or a washer, it's wrong. Report concrete, fixable problems only: wrong overall
+shape, missing or extra features, wrong sizes or proportions (use the measurements), parts that
+float or don't connect, holes in the wrong place or size, wrong orientation, or features that
+won't print. Set "matches" to true only if it does what was asked. Each problem must say what to
+change."""
+
+CAD_PICK_SYSTEM = """You choose the best of several candidate designs for a 3D-printable part. Each was
+described by a reviewer who did not know the request, and measured. Pick the candidate whose
+shape, features and size best match the request. Give "best" as the candidate number."""
+
+CAD_PICK_SCHEMA = {
+    "type": "object",
+    "properties": {"best": {"type": "integer"}, "reason": {"type": "string"}},
+    "required": ["best", "reason"],
+}
 
 CAD_CHECK_SCHEMA = {
     "type": "object",

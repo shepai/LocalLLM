@@ -69,12 +69,27 @@ of the model on the CPU. That's the main reason to choose lite.
 **3D design mode** runs a design loop:
 1. looks up real dimensions and specs for the parts it must fit (servos, bearings, screws, boards)
    and any OpenSCAD functions it's unsure of;
-2. writes parametric OpenSCAD (key dimensions as variables at the top, in mm, sitting on the build plate);
+2. writes parametric OpenSCAD (key dimensions as variables at the top, in mm, sitting on the build
+   plate), building from **SHEP's shape library** where it can (below);
 3. compiles it with OpenSCAD and fixes any errors (up to 3 tries);
 4. renders iso, front, right and top views and measures the STL (bounding box, volume);
-5. the vision model looks at the renders and measurements and lists what's wrong, the coder revises,
-   and it repeats (0 / 1 / 2 / 3 checks at low / medium / high / extra effort);
-6. hands back `name.scad`, `name.stl` and the renders, and says what to tweak.
+5. **checks it blind:** the vision model describes the renders *without being told what was asked
+   for* ("a cylinder with a hole through it"), then a separate step compares that description and
+   the measurements with your request. That's what catches a "torus" that's really a washer: a
+   model that knows the request tends to see what it expects;
+6. the coder revises and it repeats (0 / 1 / 2 / 3 checks at low / medium / high / extra effort);
+7. hands back `name.scad`, `name.stl` and the renders, and says what to tweak.
+
+At high and extra effort it writes 2 or 3 drafts, compiles them all, and keeps the one whose blind
+description best matches your request before the check-and-revise rounds.
+
+**Shape library.** Small models often get basic shapes wrong when they build them from scratch
+(a torus needs `rotate_extrude`, so they fake it with cylinders). SHEP gives the model tested,
+parametric building blocks to call instead: `torus`, `tube` (washer/pipe), `rounded_box`,
+`rounded_cube`, `enclosure` + `lid`, `hex_nut`, `hex_prism`, `screw_hole`, `standoff`, `cone`,
+`pyramid`, `dome`, `capsule`, `l_bracket`, `wedge`, `spring`, `star` and `text_plate`. They're in
+`src/ponder/cad_shapes/shep_shapes.scad`. The final `.scad` includes copies of the modules it
+uses, so it opens in OpenSCAD on its own.
 
 You see the renders and a 3D view you can rotate (web page) or the renders and an "Open the STL"
 link (desktop app). To edit an existing design, attach your `.scad`. Other `.scad` files you attach

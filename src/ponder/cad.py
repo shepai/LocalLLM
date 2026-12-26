@@ -16,6 +16,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+SHAPES_FILE = Path(__file__).parent / "cad_shapes" / "shep_shapes.scad"
+SHAPES_NAME = "shep_shapes.scad"
+
 # name -> OpenSCAD --camera rotation (rx, ry, rz); --viewall/--autocenter frame the part
 VIEWS: Dict[str, Tuple[int, int, int]] = {
     "iso": (55, 0, 25),
@@ -155,10 +158,11 @@ class OpenSCAD:
         views = VIEWS if views is None else views
         with tempfile.TemporaryDirectory(prefix="shep_cad_") as tmp:
             d = Path(tmp)
+            (d / SHAPES_NAME).write_text(SHAPES_FILE.read_text(encoding="utf-8"), encoding="utf-8")
             for name, text in (extra_files or {}).items():
                 target = d / Path(name).name
                 target.write_text(text, encoding="utf-8")
-            (d / "model.scad").write_text(code, encoding="utf-8")
+            (d / "model.scad").write_text(prepare_code(code), encoding="utf-8")
             rc, log = self._run(["-o", "model.stl", "model.scad"], d)
             errors, warnings = _messages(log)
             stl_path = d / "model.stl"
@@ -180,6 +184,82 @@ class OpenSCAD:
                 if rc2 == 0 and out.exists():
                     images[name] = out.read_bytes()
             return RenderResult(True, [], warnings, stl, images, mesh.size(), mesh.volume(), mesh.count, log)
+
+
+# --- SHEP's shape library ---------------------------------------------------------------------
+@dataclass
+class LibModule:
+    name: str
+    signature: str      # "torus(R = 20, r = 5, fn = 96)"
+    doc: str            # the comment above it
+    code: str           # doc comment + module definition
+
+
+def library() -> Dict[str, LibModule]:
+    """Parse shep_shapes.scad into its modules (cached on first use)."""
+    global _LIB
+    if _LIB is None:
+        _LIB = {}
+        lines = SHAPES_FILE.read_text(encoding="utf-8").splitlines()
+        i = 0
+        doc: List[str] = []
+        while i < len(lines):
+            line = lines[i]
+            m = re.match(r"\s*module\s+(\w+)\s*\((.*?)\)\s*\{", line)
+            if m:
+                depth, block = 0, []
+                while i < len(lines):
+                    block.append(lines[i])
+                    depth += lines[i].count("{") - lines[i].count("}")
+                    i += 1
+                    if depth <= 0:
+                        break
+                text = "\n".join(doc + block)
+                _LIB[m.group(1)] = LibModule(m.group(1), f"{m.group(1)}({m.group(2)})",
+                                             " ".join(d.lstrip("/ ").strip() for d in doc), text)
+                doc = []
+                continue
+            doc = doc + [line] if line.strip().startswith("//") else []
+            i += 1
+    return _LIB
+
+
+_LIB: Optional[Dict[str, LibModule]] = None
+_USE_LINE = re.compile(r"^\s*(use|include)\s*<\s*shep_shapes\.scad\s*>\s*;?\s*$", re.M)
+
+
+def library_summary() -> str:
+    return "\n".join(f"- {m.signature}: {m.doc}" for m in library().values())
+
+
+def _calls(code: str) -> List[str]:
+    own = set(re.findall(r"\bmodule\s+(\w+)", code))   # the design's own modules win
+    return [n for n in library() if n not in own and re.search(rf"(?<![\w.]){n}\s*\(", code)]
+
+
+def prepare_code(code: str) -> str:
+    """Make sure a design that calls library shapes can find them."""
+    if _calls(code) and not _USE_LINE.search(code):
+        return f"use <{SHAPES_NAME}>\n" + code
+    return code
+
+
+def standalone(code: str) -> str:
+    """The final .scad: the library `use` line replaced by the modules it actually needs."""
+    lib = library()
+    needed: List[str] = []
+    todo = _calls(code)
+    while todo:
+        name = todo.pop(0)
+        if name in needed:
+            continue
+        needed.append(name)
+        todo += [n for n in _calls(lib[name].code.split("{", 1)[1]) if n not in needed]
+    body = _USE_LINE.sub("", code).strip() + "\n"
+    if not needed:
+        return body
+    return (body + "\n// ---- shapes from SHEP's library (shep_shapes.scad) ----\n\n"
+            + "\n\n".join(lib[n].code for n in needed if n in lib) + "\n")
 
 
 # --- pulling code out of a reply -----------------------------------------------------------

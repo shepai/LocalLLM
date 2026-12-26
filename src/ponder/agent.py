@@ -673,15 +673,34 @@ class Researcher:
                       self.mode.id if self.mode else "")
 
     # ----- 3D design mode ----------------------------------------------------------------
-    def _scad_from(self, model: str, system: str, user: str, stage: str) -> Optional[str]:
+    def _scad_from(self, model: str, system: str, user: str, stage: str, temperature: float = 0.3) -> Optional[str]:
         from .cad import extract_scad
-        reply = self._ask(stage, model, system, user, temperature=0.3, think=self.config.thinks("write"))
+        reply = self._ask(stage, model, system, user, temperature=temperature, think=self.config.thinks("write"))
         return extract_scad(reply)
 
+    def _compile(self, scad: Any, code: str, extra_files: Dict[str, str], fix_system: str, question: str,
+                 attempts: int, label: str = "") -> Tuple[str, Any]:
+        """Compile and render, asking the coder to fix compile errors. Returns (code, render)."""
+        coder = self.config.model_for("writer")
+        render = None
+        for attempt in range(attempts + 1):
+            self.trace.log("design", f"compiling and rendering{label}" + (f" (fix {attempt})" if attempt else ""))
+            render = scad.render(code, extra_files=extra_files)
+            if render.ok or attempt == attempts:
+                break
+            errs = "\n".join(render.errors[:15])
+            self.trace.log("design", f"compile error: {render.errors[0][:120] if render.errors else '?'}")
+            fixed = self._scad_from(coder, fix_system,
+                                    f"Request: {question}\n\nCode:\n```openscad\n{code}```\n\nErrors:\n{errs}",
+                                    "design", temperature=0.2)
+            code = fixed or code
+        return code, render
+
     def design(self, original: str, question: str, history: List[Message], start: float) -> Result:
-        """Write OpenSCAD, compile it (fixing errors), render views, check them with a vision
-        model against the request and the measurements, revise, and hand back the files."""
-        from .cad import design_name
+        """Write OpenSCAD (using SHEP's shape library), compile it (fixing errors), render views,
+        have a vision model describe the renders without seeing the request, judge that against
+        the request, revise, and hand back the files. At high effort, several drafts compete."""
+        from .cad import design_name, extract_scad, library_summary, standalone
         c = self.config
         coder = c.model_for("writer")
         problems: List[str] = []
@@ -707,103 +726,139 @@ class Researcher:
 
         convo = (f"Earlier conversation:\n{render_history(history, self.persona.name)}\n\n") if history else ""
         voice = self.persona.voice() + self._mode_prompt()
-        write_system = P.CAD_WRITE_SYSTEM.format(voice=voice, today=self._today())
+        lib = library_summary()
+        write_system = P.CAD_WRITE_SYSTEM.format(voice=voice, today=self._today(), library=lib)
+        fix_system = P.CAD_FIX_SYSTEM.format(voice=voice, library=lib)
+        revise_system = P.CAD_REVISE_SYSTEM.format(voice=voice, library=lib)
         brief = self._with_files(question, f"{convo}Request: {question}\n\nResearch notes:\n{notes_text}")
 
-        # 2. write the first version
-        self.trace.log("design", "writing OpenSCAD")
-        code = self._scad_from(coder, write_system, brief, "design")
-        if not code:
+        # 2. draft: one version, or several at high effort (different temperatures)
+        scad = self.openscad
+        n = max(1, c.design_candidates) if scad.available else 1
+        drafts: List[str] = []
+        for i, temp in enumerate([0.3, 0.7, 0.9, 1.0][:n] + [1.0] * max(0, n - 4)):
+            self.trace.log("design", "writing OpenSCAD" + (f" (draft {i + 1} of {n})" if n > 1 else ""))
+            code = self._scad_from(coder, write_system, brief, "design", temperature=temp)
+            if code:
+                drafts.append(code)
+        if not drafts:
             raw = self._ask("design", coder, write_system, brief + "\n\n(Reply with the code in one ```openscad block.)",
                             temperature=0.2)
-            from .cad import extract_scad
             code = extract_scad(raw)
-        if not code:
+            if code:
+                drafts.append(code)
+        if not drafts:
             return self._finish_design(original, "I couldn't produce OpenSCAD code for that. Could you "
                                        "describe the part in more detail?", None, None, start, problems)
-
-        scad = self.openscad
-        render = None
-        review: Dict[str, Any] = {}
-        checks_left = c.design_checks
-        revisions = 0
         if not scad.available:
             problems.append("OpenSCAD isn't installed, so the design wasn't compiled, rendered or checked. "
                             "Install it from https://openscad.org (or set OPENSCAD to its path).")
             self.trace.log("design", "OpenSCAD not found: skipping compile and checks")
-        while scad.available:
-            # 3. compile, fixing errors
-            for attempt in range(c.design_fix_attempts + 1):
-                self.trace.log("design", "compiling and rendering" + (f" (fix {attempt})" if attempt else ""))
-                render = scad.render(code, extra_files=extra_files)
-                if render.ok:
-                    break
-                if attempt == c.design_fix_attempts:
-                    break
-                errs = "\n".join(render.errors[:15])
-                self.trace.log("design", f"compile error: {render.errors[0][:120] if render.errors else '?'}")
-                fixed = self._scad_from(coder, P.CAD_FIX_SYSTEM.format(voice=voice),
-                                        f"Request: {question}\n\nCode:\n```openscad\n{code}```\n\nErrors:\n{errs}",
-                                        "design")
-                code = fixed or code
-            if not render or not render.ok:
-                problems.append("The last version still doesn't compile: "
-                                + ("; ".join((render.errors if render else [])[:3]) or "unknown error"))
-                break
-            self.trace.log("design", f"compiled: {render.measurements()}")
-            # 4. look at it
-            if checks_left <= 0 or not render.images:
-                if not render.images:
-                    self.trace.log("design", "no renders came back, skipping the visual check")
-                break
+            return self._finish_design(original, None, standalone(drafts[0]), None, start, problems, notes_text,
+                                       {}, name, question)
+
+        # 3. compile each draft, fixing errors
+        compiled: List[Tuple[str, Any]] = []
+        last: Tuple[str, Any] = (drafts[-1], None)
+        for i, d in enumerate(drafts):
+            label = f" draft {i + 1}" if len(drafts) > 1 else ""
+            attempts = c.design_fix_attempts if len(drafts) == 1 else min(1, c.design_fix_attempts)
+            code_i, render_i = self._compile(scad, d, extra_files, fix_system, question, attempts, label)
+            last = (code_i, render_i)
+            if render_i is not None and render_i.ok:
+                compiled.append((code_i, render_i))
+                self.trace.log("design", f"compiled{label}: {render_i.measurements()}")
+        if not compiled:
+            code, render = last
+            problems.append("The design still doesn't compile: "
+                            + ("; ".join((render.errors if render else [])[:3]) or "unknown error"))
+            return self._finish_design(original, None, standalone(code), render, start, problems, notes_text,
+                                       {}, name, question)
+        code, render = compiled[0]
+        if len(compiled) > 1:
+            code, render = self._pick_best(question, compiled)
+
+        # 4. look at it without knowing the request, judge, revise
+        review: Dict[str, Any] = {}
+        checks_left = c.design_checks
+        if checks_left > 0 and not render.images:
+            self.trace.log("design", "no renders came back, skipping the visual check")
+        while checks_left > 0 and render.images:
             checks_left -= 1
             review = self._check_design(question, notes_text, code, render)
             if review.get("matches") or not review.get("problems"):
                 break
-            # 5. revise
-            revisions += 1
             issues = "\n".join(f"- {p}" for p in review.get("problems", []))
+            seen = review.get("seen") or {}
+            looks = f"\n\nWhat it currently looks like: {seen.get('shape', '')}. {seen.get('description', '')}" if seen else ""
             self.trace.log("design", f"revising ({len(review.get('problems', []))} issue(s))")
-            revised = self._scad_from(coder, P.CAD_REVISE_SYSTEM.format(voice=voice),
+            revised = self._scad_from(coder, revise_system,
                                       f"{brief}\n\nCurrent code:\n```openscad\n{code}```\n\n"
-                                      f"Measurements: {render.measurements()}\n\nProblems found:\n{issues}",
+                                      f"Measurements: {render.measurements()}{looks}\n\nProblems found:\n{issues}",
                                       "design")
             if not revised or revised == code:
                 break
-            code = revised
-            if checks_left <= 0:
-                # one last compile so the files match the final code
-                final = scad.render(code, extra_files=extra_files)
-                if final.ok:
-                    render = final
-                else:
-                    problems.append("The final revision didn't compile; the files are from the last working version.")
+            new_code, new_render = self._compile(scad, revised, extra_files, fix_system, question,
+                                                 c.design_fix_attempts)
+            if new_render is None or not new_render.ok:
+                problems.append("A revision didn't compile, so the files are from the last version that did.")
                 break
+            code, render = new_code, new_render
+            self.trace.log("design", f"compiled: {render.measurements()}")
 
-        return self._finish_design(original, None, code, render, start, problems, notes_text, review, name,
-                                   question)
+        return self._finish_design(original, None, standalone(code), render, start, problems, notes_text, review,
+                                   name, question)
+
+    def _describe(self, render: Any) -> Optional[Dict[str, Any]]:
+        """The vision model says what it sees, without being told what it's meant to be."""
+        c = self.config
+        if not c.vision_model or not render.images:
+            return None
+        views = list(render.images)
+        self.trace.log("look", f"describing {len(views)} renders with {c.vision_model} (without the request)")
+        seen = self._ask_json("look", c.vision_model, P.CAD_DESCRIBE_SYSTEM,
+                              f"Images, in order: {', '.join(views)} views.\nMeasured size: {render.measurements()}.",
+                              P.CAD_DESCRIBE_SCHEMA, temperature=0.1, think=False,
+                              images=[render.images[v] for v in views])
+        self.trace.log("look", f"sees: {seen.get('shape', '?')}. {seen.get('description', '')}"[:300])
+        return seen
 
     def _check_design(self, question: str, notes_text: str, code: str, render: Any) -> Dict[str, Any]:
         c = self.config
-        views = list(render.images)
-        vision = c.vision_model
-        user = (f"Request: {question}\n\nMeasurements: {render.measurements()}\n\nRelevant specs:\n{notes_text}\n\n"
-                f"OpenSCAD code:\n```openscad\n{code}```\n\nImages, in order: {', '.join(views)} views.")
-        if vision:
-            self.trace.log("check", f"looking at {len(views)} renders with {vision}")
-            review = self._ask_json("check", vision, P.CAD_CHECK_SYSTEM, user, P.CAD_CHECK_SCHEMA,
-                                    temperature=0.2, think=c.thinks("judge"),
-                                    images=[render.images[v] for v in views])
+        seen = self._describe(render)
+        if seen:
+            looked = ("What a reviewer saw in the renders, WITHOUT knowing what was asked for:\n"
+                      + json.dumps(seen, indent=1))
         else:
-            self.trace.log("check", "no vision model set: checking the code and measurements only")
-            review = self._ask_json("check", c.model_for("judge"), P.CAD_CHECK_SYSTEM,
-                                    user + "\n\n(No images available: judge from the code and measurements.)",
-                                    P.CAD_CHECK_SCHEMA, temperature=0.2, think=c.thinks("judge"))
+            self.trace.log("check", "no vision model: checking the code and measurements only")
+            looked = "(No images available: judge from the code and measurements.)"
+        user = (f"Request: {question}\n\n{looked}\n\nMeasurements: {render.measurements()}\n\n"
+                f"Relevant specs:\n{notes_text}\n\nOpenSCAD code:\n```openscad\n{code}```")
+        review = self._ask_json("check", c.model_for("judge"), P.CAD_CHECK_SYSTEM, user, P.CAD_CHECK_SCHEMA,
+                                temperature=0.2, think=c.thinks("judge"))
         review.setdefault("problems", [])
+        if seen:
+            review["seen"] = seen
         self.trace.log("check", ("looks right" if review.get("matches") else
                                  f"{len(review['problems'])} problem(s): " + "; ".join(map(str, review["problems"][:3])))[:300],
                        review=review)
         return review
+
+    def _pick_best(self, question: str, compiled: List[Tuple[str, Any]]) -> Tuple[str, Any]:
+        seen = [self._describe(r) for _, r in compiled]
+        listing = "\n\n".join(
+            f"Candidate {i + 1}: measured {r.measurements()}.\n"
+            + (f"A reviewer who didn't know the request saw: {json.dumps(s)}" if s else
+               f"Code:\n```openscad\n{code[:3000]}```")
+            for i, ((code, r), s) in enumerate(zip(compiled, seen)))
+        data = self._ask_json("check", self.config.model_for("judge"), P.CAD_PICK_SYSTEM,
+                              f"Request: {question}\n\n{listing}", P.CAD_PICK_SCHEMA, temperature=0.1)
+        try:
+            best = min(max(int(data.get("best", 1)) - 1, 0), len(compiled) - 1)
+        except (TypeError, ValueError):
+            best = 0
+        self.trace.log("check", f"picked draft {best + 1} of {len(compiled)}: {data.get('reason', '')}"[:300])
+        return compiled[best]
 
     def _finish_design(self, original: str, answer: Optional[str], code: Optional[str], render: Any,
                        start: float, problems: List[str], notes_text: str = "",
