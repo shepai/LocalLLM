@@ -306,6 +306,11 @@ class Researcher:
                 live.feed(text)
             extra["on_token"] = on_token
         resp = self.llm.chat(model, messages, temperature=temperature, think=think, **extra)
+        if not _strip_think_tags(resp.content).strip() and (resp.thinking or max_tokens):
+            # it spent the whole budget thinking (some models ignore think=False): once more with room
+            self.trace.log(stage, f"{model} gave an empty reply: asking again with more room")
+            extra.pop("max_tokens", None)
+            resp = self.llm.chat(model, messages, temperature=temperature, think=think, **extra)
         if live is not None:
             live.finish()
         text = _strip_think_tags(resp.content)
@@ -326,6 +331,12 @@ class Researcher:
                 opts["max_tokens"] = max_tokens
             resp = self.llm.chat(model, messages, temperature=temperature, schema=schema, think=think, **opts)
             text = _strip_think_tags(resp.content)
+            if not text.strip() and "max_tokens" in opts:
+                self.trace.log(stage, f"{model} gave an empty reply: asking again with more room")
+                opts.pop("max_tokens")
+                max_tokens = None
+                resp = self.llm.chat(model, messages, temperature=temperature, schema=schema, think=think, **opts)
+                text = _strip_think_tags(resp.content)
             data = parse_json(text)
             self.trace.log(stage, "", kind="llm", model=model, system=system, user=user,
                            thinking=resp.thinking, output=text, attempt=attempt)
@@ -387,10 +398,16 @@ class Researcher:
 
         pairs: List[Tuple[str, str]] = []
         seen = {q.lower().strip() for q in self.pad.queries_done}
+        names = [re.escape(f.path.rsplit("/", 1)[-1]) for f in self.files] + [re.escape(f.id) for f in self.files]
+        strip = re.compile(r"\b(" + "|".join(names) + r")\b", re.I) if names else None
         for sq in data.get("subquestions", []) or []:
             sub = str(sq.get("question", "")).strip() or question
             for q in sq.get("queries", []) or []:
                 q = str(q).strip()
+                if strip:   # a search engine knows nothing about the user's own files
+                    q = " ".join(strip.sub(" ", q).split())
+                    if len(q) < 4:
+                        continue
                 if q and q.lower() not in seen:
                     seen.add(q.lower())
                     pairs.append((sub, q))
@@ -633,6 +650,19 @@ class Researcher:
                          self._with_files(question or message, message),
                          temperature=0.5, think=c.thinks("direct"), history=history, stream=True)
 
+    def _about_pictures(self, question: str) -> bool:
+        """'What's in this photo?', 'read this screenshot', 'describe these'... with pictures attached
+        and a vision model to look at them: answer by looking, not by searching the web."""
+        if self._designs() or not self.config.vision_model or not self._pictures():
+            return False
+        if any(not f.data for f in self.files):     # documents attached too: let the router decide
+            return False
+        q = question.lower()
+        return bool(re.search(r"\b(this|these|the|my|attached)\s+(photo|picture|image|pic|screenshot|screen ?shot|"
+                              r"photos|pictures|images|pics|screenshots|diagram|drawing|chart|graph)s?\b"
+                              r"|\bwhat('?s| is| are)\b.*\b(in|on|this|these|it)\b|\b(describe|read|transcribe|"
+                              r"identify|caption|explain)\b", q)) and len(question) < 300
+
     def _pictures(self) -> List[InputFile]:
         return [f for f in self.files if f.data and f.path.lower().endswith((".png", ".jpg", ".jpeg"))]
 
@@ -652,10 +682,12 @@ class Researcher:
             self.trace.log("look", f"looking at {f.path} with {c.vision_model}")
             desc = self._ask("look", str(c.vision_model), P.PICTURE_DESCRIBE_SYSTEM,
                              f"Describe this picture ({f.path}).", temperature=0.2, think=False,
-                             images=[f.data], max_tokens=600).strip()  # type: ignore[list-item]
+                             images=[f.data], max_tokens=1200).strip()  # type: ignore[list-item]
             if desc:
                 f.text = f"{f.text}\nWhat the picture shows (described by {c.vision_model}):\n{desc}"
                 self.trace.log("look", f"{f.path}: {desc[:160]}")
+            else:
+                self.trace.log("look", f"{c.vision_model} couldn't describe {f.path}")
 
     # ----- main entry ------------------------------------------------------------
     def run(self, question: str, history: Optional[List[Message]] = None,
@@ -681,7 +713,11 @@ class Researcher:
 
         if not self._designs():          # 3D design mode uses pictures as references instead
             self._see_pictures()
-        mode, question = self.route(question, history)
+        if self._about_pictures(question):
+            self.trace.log("route", "direct: a question about the attached picture(s)")
+            mode = "direct"
+        else:
+            mode, question = self.route(question, history)
         if mode == "design":
             return self.design(original, question, history, start)
         if mode == "direct":

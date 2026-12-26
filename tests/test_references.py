@@ -186,3 +186,55 @@ def test_writer_that_reviews_the_drafts_is_asked_again():
     llm = Meta()
     res = Assistant(Config(max_rounds=1), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask("What are widgets?")
     assert llm.writes == 2 and res.answer.startswith("Widgets are small gadgets")
+
+
+def test_empty_vision_reply_is_retried_and_picture_questions_skip_the_web():
+    class Thinker(SeeingLLM):
+        def __init__(self):
+            super().__init__()
+            self.routes = 0
+            self.empty_once = True
+
+        def chat(self, model, messages, **kw):
+            system = messages[0]["content"]
+            if "decide how" in system:
+                self.routes += 1
+            if "Describe the attached picture" in system and self.empty_once:
+                self.empty_once = False
+                assert kw.get("max_tokens") == 1200
+                return ChatResponse("", thinking="Hmm, let me look closely at every pixel..." * 50)
+            return super().chat(model, messages, **kw)
+
+    class WithOptions(Thinker):
+        supports_options = True
+
+    llm = WithOptions()
+    search = FakeSearch()
+    a = Assistant(Config.from_effort("high"), llm=llm, search=search, fetcher=FakeFetcher())
+    events = []
+    res = a.ask("What's in this image?", mode="chat", files=load_bytes([("17983192064213.jpg", png())]),
+                on_event=lambda s, m, d: events.append((s, m)))
+    log = [m for _, m in events]
+    assert any("gave an empty reply: asking again" in m for m in log)
+    assert any("17983192064213.jpg: A photo of a red bicycle" in m for m in log)
+    assert llm.routes == 0 and search.queries == [] if hasattr(search, "queries") else llm.routes == 0
+    assert "red bicycle" in res.answer and res.mode == "direct"
+
+
+def test_search_queries_never_include_attachment_names():
+    from test_pipeline import FakeLLM
+
+    class Planner(FakeLLM):
+        def chat(self, model, messages, **kw):
+            if "search queries" in messages[0]["content"].lower() and "Question:" in messages[-1]["content"]:
+                return ChatResponse(json.dumps({"subquestions": [{"question": "q", "queries": [
+                    "content of image F1 IMG_2041.jpg", "IMG_2041.jpg", "widget colours"]}]}))
+            return super().chat(model, messages, **kw)
+    from ponder.agent import Researcher
+    from ponder.scratchpad import Trace
+    r = Researcher(Config(), llm=Planner(), search=FakeSearch(), fetcher=FakeFetcher())
+    r.trace, r.files = Trace(None), load_bytes([("IMG_2041.jpg", png())])
+    from ponder.scratchpad import Scratchpad
+    r.pad = Scratchpad()
+    queries = [q for _, q in r.plan("What colour are widgets?")]
+    assert "content of image" in queries and "widget colours" in queries and not any("IMG_2041" in q for q in queries)
