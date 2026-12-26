@@ -203,6 +203,7 @@ class Researcher:
         openscad: Any = None,
         on_token: Optional[TokenHandler] = None,
         pymesh: Any = None,
+        images: Any = None,
     ):
         self.config = config or Config()
         c = self.config
@@ -211,6 +212,9 @@ class Researcher:
         self._papers = papers             # paper search for research mode (created lazily)
         self._openscad = openscad         # OpenSCAD runner for 3D design mode (created lazily)
         self._pymesh = pymesh             # Python mesh-script runner for 3D design mode (created lazily)
+        self._images = images             # image search for 3D design references (created lazily)
+        self._refs: List[Any] = []        # reference pictures for this design
+        self._breakdown: Dict[str, Any] = {}
         self.on_token = on_token          # on_token(text, reset): the final answer as it's written
         self.llm = llm or OllamaClient(
             c.ollama_url, timeout=c.request_timeout, num_ctx=c.num_ctx, keep_alive=c.keep_alive
@@ -255,6 +259,16 @@ class Researcher:
             from .mesh import PythonMesh
             self._pymesh = PythonMesh()
         return self._pymesh
+
+    @property
+    def image_search(self) -> Any:
+        if self._images is None:
+            from .references import DuckDuckGoImages
+            try:
+                self._images = DuckDuckGoImages()
+            except ImportError:
+                self._images = False
+        return self._images or None
 
     def _designs(self) -> bool:
         return self._uses("openscad") or self._uses("python")
@@ -613,6 +627,7 @@ class Researcher:
         self.pad = Scratchpad()
         self.files = list(files or [])
         self.output = output
+        self._refs, self._breakdown = [], {}
         self._files_ctx = None
         self._original = question
         c = self.config
@@ -766,6 +781,9 @@ class Researcher:
                 self.trace.log("plan", "no specs to look up")
             notes_text = render_notes(self._notes_for_prompt(question))
 
+        # 2. reference pictures: attached, renders of attached STLs, or a web image search
+        ref_text = self._references(original, question)
+
         convo = (f"Earlier conversation:\n{render_history(history, self.persona.name)}\n\n") if history else ""
         voice = self.persona.voice() + self._mode_prompt()
         lib = library_summary()
@@ -775,7 +793,7 @@ class Researcher:
         revise_system = P.CAD_REVISE_SYSTEM.format(voice=voice, library=lib)
         parts_system = P.CAD_PARTS_SYSTEM.format(voice=voice, shapes=shapes, today=self._today())
         parts_revise = P.CAD_PARTS_REVISE_SYSTEM.format(voice=voice, shapes=shapes)
-        brief = self._with_files(question, f"{convo}Request: {question}\n\nResearch notes:\n{notes_text}")
+        brief = self._with_files(question, f"{convo}Request: {question}\n\nResearch notes:\n{notes_text}{ref_text}")
         if tool == "python":
             return self.design_python(original, question, brief, notes_text, name, start, problems)
 
@@ -1040,6 +1058,99 @@ class Researcher:
         return self._finish_design(original, None, code, render, start, problems, notes_text, review, name,
                                    question, lang="python")
 
+    # ----- reference pictures ---------------------------------------------------------------
+    def _references(self, original: str, question: str) -> str:
+        """Gather reference pictures and have the vision model break the object into parts.
+        Returns text for the design brief ("" when there are no references)."""
+        from .references import Reference, model_references, search_references
+        c = self.config
+        refs: List[Any] = []
+        for f in self.files:
+            if not f.data:
+                continue
+            low = f.path.lower()
+            if low.endswith(".stl"):
+                refs += model_references(f.path, f.data)
+            elif low.endswith((".png", ".jpg", ".jpeg")):
+                refs.append(Reference(f.path, f.data, "", "attached"))
+        size_hint = ""
+        if not refs and self._uses("images") and c.reference_images > 0:
+            data = self._ask_json("refs", c.model_for("fast"), P.CAD_REF_QUERY_SYSTEM, f"Request: {question}",
+                                  P.CAD_REF_QUERY_SCHEMA, max_tokens=200)
+            size_hint = str(data.get("size") or "").strip()
+            query = str(data.get("query") or "").strip()
+            if data.get("search") and query:
+                backend = self.image_search
+                if backend is None:
+                    self.trace.log("refs", "image search isn't available (pip install ddgs)")
+                else:
+                    self.trace.log("refs", f"looking for reference pictures: {query}")
+                    refs = search_references(backend, query, c.reference_images)
+                    self.trace.log("refs", f"found {len(refs)} picture(s)" if refs else "no usable pictures found")
+            else:
+                self.trace.log("refs", "no reference pictures needed")
+        if not refs:
+            return ""
+        self._refs = refs[:6]
+        if not c.vision_model:
+            self.trace.log("refs", "no vision model, so the pictures can't be used")
+            return ""
+        shown = self._refs[:4]
+        self.trace.log("refs", f"breaking the object down from {len(shown)} picture(s) with {c.vision_model}")
+        listing = "\n".join(f"{i + 1}. {r.label}" for i, r in enumerate(shown))
+        bd = self._ask_json("refs", c.vision_model, P.CAD_BREAKDOWN_SYSTEM,
+                            f"Request: {question}\n\nPictures, in order:\n{listing}",
+                            P.CAD_BREAKDOWN_SCHEMA, temperature=0.1, think=False,
+                            images=[r.data for r in shown], max_tokens=900)
+        if not bd.get("parts"):
+            self.trace.log("refs", "couldn't break the pictures down into parts")
+            return ""
+        if size_hint and not bd.get("size"):
+            bd["size"] = size_hint
+        self._breakdown = bd
+        names = ", ".join(str(p.get("name", "?")) for p in bd["parts"][:8])
+        self.trace.log("refs", f"{bd.get('overall', '')}; parts: {names}"[:300])
+        return ("\n\nReference breakdown (from pictures of the object; build it from these parts, keeping "
+                "their proportions and positions, then add the details. If the request gives no real size, "
+                "pick a sensible one and say so):\n" + self._breakdown_text())
+
+    def _breakdown_text(self) -> str:
+        bd = self._breakdown
+        lines = [f"Object: {bd.get('object') or '?'}. Overall: {bd.get('overall', '')}"]
+        if bd.get("proportions"):
+            lines.append(f"Proportions (width : depth : height): {bd['proportions']}")
+        if bd.get("symmetry"):
+            lines.append(f"Symmetry: {bd['symmetry']}")
+        if bd.get("size"):
+            lines.append(f"Real size: {bd['size']}")
+        for p in bd.get("parts", [])[:12]:
+            if isinstance(p, dict):
+                lines.append(f"- {p.get('name', '?')}: {p.get('shape', '?')}, {p.get('size', '?')}, at "
+                             f"{p.get('position', '?')}" + (f", attached to {p['attaches_to']}" if p.get("attaches_to") else ""))
+        if bd.get("details"):
+            lines.append("Details: " + "; ".join(map(str, bd["details"][:8])))
+        if bd.get("unclear"):
+            lines.append("Not visible (use judgement): " + "; ".join(map(str, bd["unclear"][:5])))
+        return "\n".join(lines)
+
+    def _compare_with_references(self, render: Any) -> Dict[str, Any]:
+        """The vision model sees the references next to the renders and lists differences in form."""
+        c = self.config
+        refs = [r for r in self._refs if r.kind != "model"][:2] or self._refs[:2]
+        views = [v for v in ("iso", "front") if v in render.images] or list(render.images)[:2]
+        self.trace.log("look", f"comparing the renders with {len(refs)} reference picture(s)")
+        data = self._ask_json("look", str(c.vision_model),
+                              P.CAD_COMPARE_SYSTEM.format(refs=len(refs), renders=len(views), views=", ".join(views)),
+                              "References: " + "; ".join(r.label for r in refs) + f"\nRenders: {', '.join(views)} views."
+                              + (f"\nWhat the object should have:\n{self._breakdown_text()}" if self._breakdown else ""),
+                              P.CAD_COMPARE_SCHEMA, temperature=0.1, think=False,
+                              images=[r.data for r in refs] + [render.images[v] for v in views], max_tokens=500)
+        if data:
+            major = data.get("major_differences") or []
+            self.trace.log("look", ("looks like the reference" if data.get("same_object") and not major else
+                                    "differs from the reference: " + "; ".join(map(str, major[:3])))[:300])
+        return data
+
     def _describe(self, render: Any) -> Optional[Dict[str, Any]]:
         """The vision model says what it sees, without being told what it's meant to be."""
         c = self.config
@@ -1064,13 +1175,24 @@ class Researcher:
         else:
             self.trace.log("check", "no vision model: checking the code and measurements only")
             looked = "(No images available: judge from the code and measurements.)"
-        user = (f"Request: {question}\n\n{looked}\n\nMeasurements: {render.measurements()}\n\n"
+        expected = ("\n\nWhat the reference pictures show it should be:\n" + self._breakdown_text()
+                    if self._breakdown else "")
+        user = (f"Request: {question}{expected}\n\n{looked}\n\nMeasurements: {render.measurements()}\n\n"
                 f"Relevant specs:\n{notes_text}\n\n{_LANG[lang]}:\n```{lang}\n{code}```")
         review = self._ask_json("check", c.model_for("judge"), P.CAD_CHECK_SYSTEM, user, P.CAD_CHECK_SCHEMA,
                                 temperature=0.2, think=c.thinks("judge"), max_tokens=600)
         review.setdefault("problems", [])
         if seen:
             review["seen"] = seen
+        if self._refs and c.vision_model and render.images:
+            compared = self._compare_with_references(render)
+            if compared:
+                review["references"] = compared
+                major = [str(d) for d in compared.get("major_differences") or [] if str(d).strip()]
+                if major and (not compared.get("same_object", True) or len(major) >= 2):
+                    review["matches"] = False
+                    have = {p.lower() for p in map(str, review["problems"])}
+                    review["problems"] += [f"Compared with the reference: {d}" for d in major[:4] if d.lower() not in have]
         self.trace.log("check", ("looks right" if review.get("matches") else
                                  f"{len(review['problems'])} problem(s): " + "; ".join(map(str, review["problems"][:3])))[:300],
                        review=review)
@@ -1139,6 +1261,10 @@ class Researcher:
             issues = "; ".join(str(p).rstrip(".") for p in review.get("problems", [])[:3])  # type: ignore[union-attr]
             text = (f"**Not right yet.** The last check found: {issues}. Try again at high effort, "
                     f"or describe the part another way.\n\n{text}")
+        web = [r for r in self._refs if getattr(r, "kind", "") == "web" and r.source]
+        if web:
+            text += "\n\nReference pictures I worked from: " + ", ".join(
+                f"[{r.label.removeprefix('web: ')[:60]}]({r.source})" for r in web)
         elapsed = time.monotonic() - start
         self.trace.log("done", f"design finished in {elapsed:.0f}s: {len(out)} file(s)")
         return Result(original, text, "design", sources, 1, list(self.pad.notes), [], review or {},

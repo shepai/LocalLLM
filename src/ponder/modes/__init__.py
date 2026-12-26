@@ -20,7 +20,7 @@ from ..config import EFFORTS
 
 BUILTIN = Path(__file__).parent / "modes.toml"
 ROLES = ("model", "fast_model", "vision_model")
-TOOLS = ("web", "papers", "openscad", "python")
+TOOLS = ("web", "papers", "openscad", "python", "images")
 DESIGN_TOOLS = ("auto", "openscad", "python")
 
 

@@ -368,3 +368,70 @@ than patching around it.
 """ + _PY_RULES + """
 
 Reply with the whole updated script in a single ```python block and nothing else."""
+
+
+# --- reference pictures for 3D design ----------------------------------------------------------
+CAD_REF_QUERY_SYSTEM = """You help a 3D design assistant decide whether to look up reference pictures.
+Look at the request. If it names a specific object whose appearance matters and that a picture
+would show (a product, a real part like a servo or a connector, a landmark, a tool, a vehicle, a
+named design), set "search" to true and give a short image-search query for a clear picture of
+the whole object, ideally plain-background product shots or several angles. If it's a generic
+shape or the user already described it fully (a box with two holes, a torus, a 40 mm bracket),
+set "search" to false. In "size" put the object's real-world size if the request gives one or it's
+well known, else an empty string."""
+
+CAD_REF_QUERY_SCHEMA = {
+    "type": "object",
+    "properties": {"search": {"type": "boolean"}, "query": {"type": "string"}, "size": {"type": "string"}},
+    "required": ["search", "query"],
+}
+
+CAD_BREAKDOWN_SYSTEM = """You are shown reference pictures of an object that is going to be modelled for 3D
+printing, and the request. Break the object down so someone who can't see the pictures can build
+it from simple solids. Work from what the pictures show, not from guesses about the name.
+
+- overall: its overall form in a few words, and its proportions as width : depth : height
+  (e.g. "1 : 1 : 1.3"), and any symmetry (mirror left/right, round about a vertical axis, ...).
+- parts: every main part, biggest first. For each: a name, the simple solid it is closest to
+  (sphere, cylinder, ring/torus, box, rounded box, cone, dome, plate, tube, wedge, handle/arc, ...),
+  its size compared with the whole object (e.g. "full width", "about 1/3 of the height"), where
+  it sits (centre, top, front, left side, wrapped around the middle, ...), and what it attaches to.
+- details: smaller features worth adding (holes, slots, grooves, a lens, ridges, text).
+- unclear: anything the pictures don't show (the back, the inside, exact sizes).
+If the pictures disagree, follow the clearest one. Be concrete and literal."""
+
+CAD_BREAKDOWN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "object": {"type": "string"},
+        "overall": {"type": "string"},
+        "proportions": {"type": "string"},
+        "symmetry": {"type": "string"},
+        "parts": {"type": "array", "items": {"type": "object", "properties": {
+            "name": {"type": "string"}, "shape": {"type": "string"}, "size": {"type": "string"},
+            "position": {"type": "string"}, "attaches_to": {"type": "string"}},
+            "required": ["name", "shape", "size", "position"]}},
+        "details": {"type": "array", "items": {"type": "string"}},
+        "unclear": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["overall", "parts"],
+}
+
+CAD_COMPARE_SYSTEM = """You compare a 3D model with reference pictures of what it should look like. The first
+{refs} picture(s) are the references; the remaining {renders} are renders of the model ({views}).
+Ignore colour, texture, lighting and background: the model is one solid colour. Judge the form:
+the overall shape and proportions, which parts are there, where they sit, and how they connect.
+List major differences (missing or extra parts, wrong overall shape, parts in the wrong place,
+proportions clearly off) and minor ones (small details). Each difference must say what to change
+in the model. Set "same_object" to true only if someone would recognise the model as the object
+in the references."""
+
+CAD_COMPARE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "same_object": {"type": "boolean"},
+        "major_differences": {"type": "array", "items": {"type": "string"}},
+        "minor_differences": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["same_object", "major_differences"],
+}

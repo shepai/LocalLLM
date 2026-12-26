@@ -109,13 +109,21 @@ def bytes_to_text(name: str, data: bytes) -> Optional[str]:
     return text
 
 
-MODEL_EXT = {".stl"}
+MODEL_EXT = {".stl", ".png", ".jpg", ".jpeg"}
 
 
 def model_input(fid: str, name: str, data: bytes) -> Optional[InputFile]:
-    """An attached 3D model: kept as bytes, with a one-line description as its text."""
-    if PurePosixPath(name.lower()).suffix not in MODEL_EXT or len(data) < 84:
+    """An attached 3D model or picture: kept as bytes, with a one-line description as its text.
+    3D design mode uses them as references (and STLs as models to edit)."""
+    ext = PurePosixPath(name.lower()).suffix
+    if ext not in MODEL_EXT or len(data) < 84:
         return None
+    if ext != ".stl":
+        from .references import describe_image, image_size
+        size = image_size(data)
+        if not size or min(size) < 16:     # not a real picture
+            return None
+        return InputFile(fid, name, describe_image(name, data), data)
     try:
         from .mesh import describe_stl
         text = describe_stl(name, data)

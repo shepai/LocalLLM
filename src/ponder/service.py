@@ -35,6 +35,7 @@ class Assistant:
         papers: Optional[SearchBackend] = None,
         openscad: Any = None,
         pymesh: Any = None,
+        images: Any = None,
     ):
         self.config = config or Config()
         c = self.config
@@ -47,6 +48,7 @@ class Assistant:
         self.papers = papers
         self.openscad = openscad
         self.pymesh = pymesh
+        self.images = images
         self._installed: Optional[List[str]] = None
         self._installed_at = 0.0
         self._sizes: Optional[Dict[str, int]] = None
@@ -205,7 +207,7 @@ class Assistant:
             researcher = Researcher(
                 config, llm=self.llm, search=self.search, fetcher=self.fetcher,
                 persona=persona, on_event=on_event, mode=chat_mode,
-                papers=self.papers, openscad=self.openscad, pymesh=self.pymesh, on_token=on_token,
+                papers=self.papers, openscad=self.openscad, pymesh=self.pymesh, images=self.images, on_token=on_token,
             )
             result = researcher.run(question, history, files, output)
             for note in self.check_spill(None):

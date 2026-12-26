@@ -90,6 +90,22 @@ of the model on the CPU. That's the main reason to choose lite.
 At high and extra effort it writes 2 or 3 drafts, compiles them all, and keeps the one whose blind
 description best matches your request before the check-and-revise rounds.
 
+**Reference pictures.** Before designing, SHEP gathers pictures of what it's making:
+
+- pictures you attach (PNG or JPEG: photos, sketches, screenshots, drawings);
+- renders of any STL you attach;
+- when you attach none and name a specific object (a product, a real part, a tool), a few pictures
+  from a web image search (2 / 3 / 4 at medium / high / extra effort; none at low).
+
+The vision model breaks the object down from them: its overall form and proportions, each main
+part as a simple solid, how big it is compared with the whole, where it sits and what it attaches
+to, plus details and what the pictures don't show. The coder builds from that breakdown. When the
+design is checked, the vision model also sees the references next to the renders and lists the
+differences in form ("the handles should wrap around the sphere"), which feed the revisions. Web
+pictures are only shown to the models, not saved into your files; the reply links the pages they
+came from. A photo shows shape, not size, so give one real dimension ("about 30 cm across") for
+the best result. Remove `"images"` from the cad mode's `tools` to turn the web search off.
+
 **Python designs and STL editing.** SHEP can also design in Python, which is better for
 patterns, maths-defined shapes and anything OpenSCAD's language makes awkward, and it can edit STL
 files you attach. Install the mesh tools in SHEP's environment once:
@@ -475,6 +491,8 @@ src/ponder/
   personas/shep/   the built-in SHEP persona
   service.py       shared front door with a queue (used by the server and the bot)
   server.py        web server + API (standard library only)
+  references.py    reference pictures for 3D design: attached, rendered from STLs, image search
+  mesh.py          Python mesh scripts: checks, runner, numpy STL renderer
   share.py         SHEP addresses, the access key, home-network address, Cloudflare tunnel
   web/index.html   the chat page
   files.py         reading attachments, parsing and safely writing output files
