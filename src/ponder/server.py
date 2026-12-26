@@ -41,15 +41,22 @@ import base64
 import binascii
 import hmac
 import json
+import re
+import secrets
+import shutil
 import sys
 import threading
+import time
 import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional, Set
+from pathlib import PurePosixPath
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from . import __version__
+from .jobs import Job, JobBoard
+from .push import Pusher
 from .config import EFFORTS
 from .files import load_bytes, safe_relpath, zip_outputs
 from .llm import LLMError
@@ -62,6 +69,10 @@ MAX_BODY = 40_000_000          # base64 uploads are ~4/3 the size of the files
 MAX_JSON = 1_000_000           # everything that isn't /api/ask
 MAX_UPLOAD_BYTES = 25_000_000
 MAX_UPLOAD_FILES = 200
+UPLOAD_MB = 200                # default size limit for one pre-uploaded file (shep serve --max-upload-mb)
+UPLOADS_KEEP = 24 * 3600       # pre-uploaded files nobody used are deleted after a day
+UPLOADS_TOTAL = 4_000_000_000  # stop accepting uploads past this much on disk
+_UPLOAD_ID = re.compile(r"^[A-Za-z0-9_-]{8,40}$")
 MAX_QUESTION = 4000
 PING_SECONDS = 15.0
 
@@ -96,7 +107,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self.end_headers()
         self.send_response(204)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-File-Name")
         self.send_header("Access-Control-Max-Age", "600")
         if self.headers.get("Access-Control-Request-Private-Network"):
             self.send_header("Access-Control-Allow-Private-Network", "true")
@@ -162,6 +173,9 @@ class _Handler(BaseHTTPRequestHandler):
         store = self.server.store
         if path in ("/", "/index.html"):
             return self._send_bytes(PAGE.read_bytes(), "text/html; charset=utf-8")
+        if path == "/shep-sw.js":
+            return self._send_bytes((PAGE.parent / "shep-sw.js").read_bytes(), "text/javascript; charset=utf-8",
+                                    cache="no-cache")
         if path in ("/logo.png", "/favicon.png"):
             logo = self.server.assistant.persona.logo_path
             if not logo:
@@ -180,6 +194,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "logo": bool(a.persona.logo_path),
                 "modes": a.describe_modes(), "default_mode": a.modes.default,
                 "traits": a.persona.describe_traits(),
+                "jobs": True, "push": self.server.pusher.available,
+                "uploads": True, "max_upload_mb": self.server.max_upload_mb,
             })
         if not path.startswith("/api/"):
             return self._send_json(404, {"error": "not found"})
@@ -192,6 +208,23 @@ class _Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/chats/"):
             chat = store.get(path[len("/api/chats/"):])
             return self._send_json(200, chat) if chat else self._send_json(404, {"error": "no such chat"})
+        if path == "/api/jobs":
+            return self._send_json(200, self.server.jobs.list())
+        if path.startswith("/api/jobs/") and path.endswith("/events"):
+            job = self.server.jobs.get(path[len("/api/jobs/"):-len("/events")])
+            if job is None:
+                return self._send_json(404, {"error": "no such job (it may have finished over 30 minutes ago)"})
+            query = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            try:
+                start = max(0, int((query.get("from") or ["0"])[0]))
+            except ValueError:
+                start = 0
+            return self._stream_job(job, start)
+        if path == "/api/push/key":
+            pusher = self.server.pusher
+            if not pusher.available:
+                return self._send_json(200, {"available": False})
+            return self._send_json(200, {"available": True, "key": pusher.vapid.public})
         self._send_json(404, {"error": "not found"})
 
     def _send_output(self, rest: str) -> None:
@@ -223,6 +256,14 @@ class _Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/chats/"):
             ok = self.server.store.delete(path[len("/api/chats/"):])
             return self._send_json(200 if ok else 404, {"deleted": ok})
+        if path.startswith("/api/uploads/"):
+            uid = path[len("/api/uploads/"):]
+            if not _UPLOAD_ID.match(uid):
+                return self._send_json(400, {"error": "bad upload id"})
+            d = self.server.uploads_dir / uid
+            existed = d.is_dir()
+            shutil.rmtree(d, ignore_errors=True)
+            return self._send_json(200, {"deleted": existed})
         self._send_json(404, {"error": "not found"})
 
     # -- POST --------------------------------------------------------------
@@ -235,11 +276,15 @@ class _Handler(BaseHTTPRequestHandler):
         store = self.server.store
         if path == "/api/ask":
             return self._ask()
+        if path == "/api/uploads":
+            return self._upload()
         data = self._read_json()
         if data is None:
             return
         if path == "/api/settings":
             return self._send_json(200, store.save_settings(data))
+        if path.startswith("/api/push/"):
+            return self._push(path[len("/api/push/"):], data)
         if path == "/api/chats":
             chat = store.create(str(data.get("title") or "New chat"), mode=data.get("mode"))
             return self._send_json(200, chat)
@@ -265,12 +310,13 @@ class _Handler(BaseHTTPRequestHandler):
         effort = data.get("effort") or None
         output = bool(data.get("output"))
         uploads = data.get("files") or []
+        upload_ids = data.get("uploads") or []
         chat_id = data.get("chat_id") or None
         mode = data.get("mode") or None
         if mode is not None and mode not in self.server.assistant.modes.modes:
             return self._send_json(400, {"error": f"unknown mode {mode!r}"})
-        if not isinstance(history, list) or not isinstance(uploads, list):
-            return self._send_json(400, {"error": "history and files must be lists"})
+        if not isinstance(history, list) or not isinstance(uploads, list) or not isinstance(upload_ids, list):
+            return self._send_json(400, {"error": "history, files and uploads must be lists"})
         if not question:
             return self._send_json(400, {"error": "empty question"})
         if len(question) > MAX_QUESTION:
@@ -290,6 +336,13 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(400, {"error": "files must be [{name, data(base64)}]"})
         if total > MAX_UPLOAD_BYTES:
             return self._send_json(400, {"error": f"files too big (max {MAX_UPLOAD_BYTES // 1_000_000} MB)"})
+        used_uploads = []
+        for uid in upload_ids[:MAX_UPLOAD_FILES]:
+            found = self._uploaded(str(uid))
+            if found is None:
+                return self._send_json(400, {"error": "an attached file is no longer on the server: attach it again"})
+            raw_files.append(found)
+            used_uploads.append(str(uid))
         inputs = load_bytes(raw_files, max_files=MAX_UPLOAD_FILES)
         if raw_files and not inputs:
             return self._send_json(400, {"error": "none of the attached files contain readable text"})
@@ -306,34 +359,17 @@ class _Handler(BaseHTTPRequestHandler):
                 store.set_mode(chat["id"], mode)
         mode = mode or chat.get("mode") or self.server.assistant.modes.default
 
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Accel-Buffering", "no")  # stop nginx buffering the stream
-        self.end_headers()
+        job = self.server.jobs.create(chat["id"], question, mode, [f.path for f in inputs])
+        job.add({"type": "chat", "chat_id": chat["id"], "job_id": job.id})
+        threading.Thread(target=self._run_job, args=(job, chat, question, history, effort, inputs, output, mode,
+                                                     used_uploads), daemon=True).start()
+        self._stream_job(job, 0)
 
-        gone = False
-        lock = threading.Lock()     # drafters and the pinger write from other threads
-        finished = threading.Event()
-
-        def emit(obj: Dict[str, Any]) -> None:
-            nonlocal gone
-            line = (json.dumps(obj) + "\n").encode()
-            with lock:
-                if gone:
-                    return
-                try:
-                    self.wfile.write(line)
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                    gone = True  # browser closed; the run finishes (and is saved) anyway
-
-        def ping() -> None:
-            while not finished.wait(self.server.ping_seconds):
-                emit({"type": "ping"})
-
-        emit({"type": "chat", "chat_id": chat["id"]})
-        threading.Thread(target=ping, daemon=True).start()
+    def _run_job(self, job: Job, chat: Dict[str, Any], question: str, history: Any, effort: Optional[str],
+                 inputs: Any, output: bool, mode: str, used_uploads: Optional[List[str]] = None) -> None:
+        """Answer in the background: the run carries on (and is saved) whoever is watching."""
+        store = self.server.store
+        emit = job.add
         try:
             result = self.server.assistant.ask(
                 question,
@@ -360,13 +396,120 @@ class _Handler(BaseHTTPRequestHandler):
                  "mode": result.mode, "chat_mode": mode},
             ])
             emit({"type": "result", "chat_id": chat["id"], **payload})
-        except LLMError as e:
-            emit({"type": "error", "message": str(e)})
+            self._notify(job, f"{self.server.assistant.persona.name} has answered", _snippet(question, result.answer))
         except Exception as e:  # keep the server alive whatever happens
-            traceback.print_exc()
-            emit({"type": "error", "message": f"{type(e).__name__}: {e}"})
+            if not isinstance(e, LLMError):
+                traceback.print_exc()
+            message = str(e) if isinstance(e, LLMError) else f"{type(e).__name__}: {e}"
+            emit({"type": "error", "message": message})
+            self._notify(job, f"{self.server.assistant.persona.name} hit a problem", _snippet(question, message))
         finally:
-            finished.set()
+            job.finish()
+            for uid in used_uploads or []:      # the temp copies have done their job
+                shutil.rmtree(self.server.uploads_dir / uid, ignore_errors=True)
+
+    def _upload(self) -> None:
+        """Save one file's raw bytes into ~/.shep/uploads/<id>/<name>, for a question to use later."""
+        srv = self.server
+        try:
+            length = int(self.headers.get("Content-Length") or -1)
+        except ValueError:
+            length = -1
+        if length < 0:
+            return self._send_json(411, {"error": "send the file with a Content-Length"})
+        limit = srv.max_upload_mb * 1_000_000
+        if length > limit:
+            return self._send_json(413, {"error": f"that file is over {srv.max_upload_mb} MB, the limit for one file "
+                                                  f"(change it with shep serve --max-upload-mb)"})
+        srv.clean_uploads()
+        if srv.uploads_size() + length > UPLOADS_TOTAL:
+            return self._send_json(507, {"error": "the temporary upload folder is full: remove some attachments"})
+        name = safe_relpath(urllib.parse.unquote(self.headers.get("X-File-Name") or "upload.bin"), strict=False) \
+            or "upload.bin"
+        uid = secrets.token_urlsafe(9)
+        target = srv.uploads_dir / uid / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        left = length
+        with open(target, "wb") as f:
+            while left > 0:
+                chunk = self.rfile.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+        if left:
+            shutil.rmtree(target.parents[len(PurePosixPath(name).parts) - 1], ignore_errors=True)
+            return self._send_json(400, {"error": "the upload was cut short"})
+        self._send_json(200, {"id": uid, "name": name, "size": length})
+
+    def _uploaded(self, uid: str) -> Optional[Tuple[str, bytes]]:
+        if not _UPLOAD_ID.match(uid):
+            return None
+        d = self.server.uploads_dir / uid
+        files = [p for p in d.rglob("*") if p.is_file()] if d.is_dir() else []
+        if not files:
+            return None
+        return files[0].relative_to(d).as_posix(), files[0].read_bytes()
+
+    def _notify(self, job: Job, title: str, body: str) -> None:
+        pusher = self.server.pusher
+        if pusher.available and pusher.subscriptions():
+            pusher.send_later({"kind": "answer", "title": title, "body": body, "chat_id": job.chat_id,
+                               "job_id": job.id}, log=lambda m: print(f"  {m}", file=sys.stderr))
+
+    def _stream_job(self, job: Job, start: int) -> None:
+        """Send a job's events from `start`, then live ones until it ends (pinging while it's quiet)."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")  # stop nginx buffering the stream
+        self.end_headers()
+        i = start
+        try:
+            while True:
+                events, done = job.wait(i, self.server.ping_seconds)
+                if events:
+                    self.wfile.write("".join(json.dumps(e) + "\n" for e in events).encode())
+                    i += len(events)
+                elif not done:
+                    self.wfile.write(b'{"type": "ping"}\n')
+                self.wfile.flush()
+                if done and i >= len(job.events):
+                    return
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return   # the page went away; the job carries on and can be picked up again
+
+    def _push(self, action: str, data: Dict[str, Any]) -> None:
+        pusher = self.server.pusher
+        if not pusher.available:
+            return self._send_json(501, {"error": "push notifications need the cryptography package on the SHEP "
+                                                  "server: pip install cryptography"})
+        try:
+            if action == "subscribe":
+                pusher.subscribe(data.get("subscription") or {}, str(data.get("page") or ""), str(data.get("icon") or ""))
+                return self._send_json(200, {"subscribed": True})
+            if action == "unsubscribe":
+                return self._send_json(200, {"unsubscribed": pusher.unsubscribe(str(data.get("endpoint") or ""))})
+            if action == "test":
+                endpoint = str(data.get("endpoint") or "")
+                subs = [s for s in pusher.subscriptions() if not endpoint or s["endpoint"] == endpoint]
+                name = self.server.assistant.persona.name
+                results = [pusher.send_one(s, {"kind": "test", "title": f"{name} notifications are on",
+                                               "body": "You'll get one like this when an answer is ready."})
+                           for s in subs]
+                return self._send_json(200, {"sent": sum(ok for ok, _ in results),
+                                             "problems": [why for ok, why in results if not ok]})
+        except ValueError as e:
+            return self._send_json(400, {"error": str(e)})
+        self._send_json(404, {"error": "not found"})
+
+
+def _snippet(question: str, answer: str) -> str:
+    text = re.sub(r"```.*?```", "[code]", answer or "", flags=re.S)
+    text = re.sub(r"[#*_`>\[\]]|\(https?://[^)]*\)", "", text)
+    text = " ".join(text.split())
+    q = " ".join(question.split())
+    return (q[:80] + ("…" if len(q) > 80 else "") + "\n" + text[:160] + ("…" if len(text) > 160 else "")).strip()
 
 
 class PonderHTTPServer(ThreadingHTTPServer):
@@ -380,15 +523,37 @@ class PonderHTTPServer(ThreadingHTTPServer):
         self.quiet = quiet
         self.store = store or ChatStore()
         self.origins: Set[str] = {o.rstrip("/").lower() for o in origins if o}
+        self.jobs = JobBoard()
+        self.pusher = Pusher(self.store.home)
         self.ping_seconds = PING_SECONDS
         if self.origins and not self.token:
             raise ValueError("other sites may only use the API when an access key is set")
+        self.max_upload_mb = UPLOAD_MB
+        self.uploads_dir = self.store.home / "uploads"
+        self.clean_uploads()
+
+    def clean_uploads(self) -> None:
+        """Delete pre-uploaded files older than a day."""
+        if not self.uploads_dir.is_dir():
+            return
+        cutoff = time.time() - UPLOADS_KEEP
+        for d in self.uploads_dir.iterdir():
+            try:
+                if d.stat().st_mtime < cutoff:
+                    shutil.rmtree(d, ignore_errors=True) if d.is_dir() else d.unlink()
+            except OSError:
+                pass
+
+    def uploads_size(self) -> int:
+        if not self.uploads_dir.is_dir():
+            return 0
+        return sum(p.stat().st_size for p in self.uploads_dir.rglob("*") if p.is_file())
 
 
 def serve(assistant: Assistant, host: str = "127.0.0.1", port: int = 8000,
           token: Optional[str] = None, quiet: bool = False, store: Optional[ChatStore] = None,
           site: Optional[str] = None, origins: Iterable[str] = (), tunnel: bool = False,
-          new_key: bool = False) -> None:
+          new_key: bool = False, max_upload_mb: int = UPLOAD_MB) -> None:
     """Run the server. With a site (https://shepai.github.io by default from the CLI), pages there may
     use it from your browser, and an access key is made (and kept in ~/.shep/server_key) if none is given."""
     from .share import Tunnel, TunnelError, banner, lan_ip, load_key, site_origin
@@ -399,6 +564,7 @@ def serve(assistant: Assistant, host: str = "127.0.0.1", port: int = 8000,
     if not token and (allowed or network or tunnel):
         token = load_key(store.home, new=new_key)
     httpd = PonderHTTPServer((host, port), assistant, token, quiet, store, allowed)
+    httpd.max_upload_mb = max(1, max_upload_mb)
     name = assistant.persona.name
     local = f"http://localhost:{httpd.server_port}"
     lan = None

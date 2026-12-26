@@ -40,6 +40,7 @@ shep models pull                 # download the full models for every mode (see 
 shep models pull --mid           # ...or the set sized for a ~12 GB GPU (RTX 3060 12 GB)
 shep models pull --lite          # ...or the smallest set, for less powerful PCs
 pip install manifold3d numpy     # optional: Python designs and STL editing in 3D design mode
+pip install cryptography         # optional: notifications from the server, even with the page closed
 shep --check                     # Ollama running? which models each mode will use? OpenSCAD found?
 ```
 
@@ -345,13 +346,26 @@ Opening the address itself (`http://localhost:8000/#key=...`) gives the same pag
   The https address works from anywhere, and it changes each time the tunnel starts. Anyone without
   the key gets nothing.
 
-Click **🔔** at the top of the chat to get a browser notification when an answer is ready while
-you're in another tab or window. If the connection drops mid-answer (laptop sleeps, tunnel
-hiccups), SHEP keeps working and saves the answer, and the page shows it as soon as it's saved.
+**Notifications and picking up where you left off.** Every answer runs as a job on the server,
+and carries on whether or not a page is watching. If you switch tabs, lock your phone or refresh,
+the page picks the answer back up where it stopped when you come back: the question, the steps so
+far and the answer as it's written. Chats still being answered say "working…" in the list.
+
+Click **🔔** at the top of the chat and allow notifications. With `pip install cryptography` where
+SHEP runs, the server itself sends them (Web Push), so they arrive even when the page is closed or
+your phone is locked. A test one arrives as soon as you turn them on. They're encrypted for your
+browser; the push service (Google's for Chrome on Android) only passes them on. Tapping one opens
+that chat. Without `cryptography` you only get them while the page is open. Notifications need an
+https page or `http://localhost`, so they work on shepai.github.io, a `--tunnel` address, or
+on the PC itself, but not on an `http://192.168…` address.
 
 The page shows SHEP's progress live, renders the answer with clickable citations, and keeps the
 conversation so follow-up questions work. Use **+ Files** / **+ Folder** (or drag files onto the
-page) to attach up to 25 MB. Tick **SHEP can write files** to get a download box with each file
+page) to attach text, code, PDFs, Word files, pictures (PNG or JPEG) and STL models. Each file is
+uploaded to a temporary folder on the SHEP PC (`~/.shep/uploads`) as soon as you attach it, so
+you can see it's there before you send; files are up to 200 MB each (`shep serve
+--max-upload-mb 500` to change), and the temporary copies are deleted once the answer is done, or
+after a day if you never send them. Pictures and models are used by 3D design mode. Tick **SHEP can write files** to get a download box with each file
 (previewable) and a zip of everything.
 
 Other sites can be allowed with `--allow-origin https://example.com`; `--no-site` turns the
@@ -369,7 +383,9 @@ GET/POST /api/settings · GET/POST /api/chats · GET/POST/DELETE /api/chats/<id>
                 Authorization: Bearer <token>
 → newline-delimited JSON: {"type":"queued"} … {"type":"progress",...} … {"type":"result","answer","sources",...}
 GET  /api/info  → {"name","creator","model","auth","modes",...}   (no key needed)
-The stream sends {"type":"ping"} every 15 s so proxies and tunnels keep it open.
+The stream sends {"type":"ping"} every 15 s so proxies and tunnels keep it open. The first event
+carries a job_id; GET /api/jobs lists running and recent jobs, and
+GET /api/jobs/<id>/events?from=N replays a job's events from N and then follows it live.
 ```
 
 Questions from several people are queued and run one at a time (`--concurrent 2` if your GPU can
@@ -493,6 +509,8 @@ src/ponder/
   server.py        web server + API (standard library only)
   references.py    reference pictures for 3D design: attached, rendered from STLs, image search
   mesh.py          Python mesh scripts: checks, runner, numpy STL renderer
+  jobs.py          answers as jobs that keep their events, so pages can reconnect
+  push.py          Web Push (VAPID + RFC 8291 encryption) for notifications
   share.py         SHEP addresses, the access key, home-network address, Cloudflare tunnel
   web/index.html   the chat page
   files.py         reading attachments, parsing and safely writing output files

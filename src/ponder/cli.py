@@ -426,6 +426,7 @@ def _cmd_serve(argv: List[str]) -> int:
     p.add_argument("--allow-origin", action="append", default=[], metavar="URL",
                    help="another site that may connect (repeatable)")
     p.add_argument("--concurrent", type=int, default=1, help="questions run at once (default 1)")
+    p.add_argument("--max-upload-mb", type=int, default=200, help="largest file the page can attach (default %(default)s MB)")
     p.add_argument("-q", "--quiet", action="store_true", help="don't log each request")
     _add_model_options(p)
     args = p.parse_args(argv)
@@ -436,7 +437,7 @@ def _cmd_serve(argv: List[str]) -> int:
     try:
         serve(assistant, args.host, args.port, args.token, args.quiet,
               site=None if args.no_site else args.site, origins=args.allow_origin,
-              tunnel=args.tunnel, new_key=args.new_key)
+              tunnel=args.tunnel, new_key=args.new_key, max_upload_mb=args.max_upload_mb)
     except OSError as e:
         print(f"Couldn't start the server on port {args.port}: {e}. Is SHEP already running? "
               f"Try --port {args.port + 1}.", file=sys.stderr)
@@ -523,7 +524,11 @@ def _cmd_site_page(argv: List[str]) -> int:
     args = p.parse_args(argv)
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         f.write(site_page(args.logo, args.help_page))
-    print(f"wrote {args.out}")
+    import shutil
+    from pathlib import Path
+    sw = Path(args.out).resolve().parent / "shep-sw.js"
+    shutil.copyfile(Path(__file__).parent / "web" / "shep-sw.js", sw)
+    print(f"wrote {args.out} and {sw.name} (put both in the same folder of the site)")
     return 0
 
 
