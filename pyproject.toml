@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ponder-llm"
-version = "0.11.0"
+version = "0.12.0"
 description = "SHEP: a local AI assistant on Ollama with chat, 3D design (OpenSCAD), coding and research modes."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -19,6 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 discord = ["discord.py>=2.3"]
+mesh = ["manifold3d>=2.5", "numpy>=1.22"]
 dev = ["pytest>=7"]
 
 [project.scripts]
@@ -29,7 +30,7 @@ shep = "ponder.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-ponder = ["web/*.html", "personas/*/*", "modes/*.toml", "cad_shapes/*.scad"]
+ponder = ["web/*.html", "personas/*/*", "modes/*.toml", "cad_shapes/*.scad", "cad_shapes/*.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

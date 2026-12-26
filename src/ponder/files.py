@@ -36,6 +36,7 @@ class InputFile:
     id: str          # "F1", "F2", ... used for citations
     path: str        # display path, relative to what you attached
     text: str
+    data: Optional[bytes] = None     # raw bytes for 3D models (.stl), which the design tools can edit
 
     @property
     def chars(self) -> int:
@@ -108,6 +109,21 @@ def bytes_to_text(name: str, data: bytes) -> Optional[str]:
     return text
 
 
+MODEL_EXT = {".stl"}
+
+
+def model_input(fid: str, name: str, data: bytes) -> Optional[InputFile]:
+    """An attached 3D model: kept as bytes, with a one-line description as its text."""
+    if PurePosixPath(name.lower()).suffix not in MODEL_EXT or len(data) < 84:
+        return None
+    try:
+        from .mesh import describe_stl
+        text = describe_stl(name, data)
+    except ImportError:   # no numpy: still usable by the tools
+        text = f"{name}: an STL file ({len(data):,} bytes)"
+    return InputFile(fid, name, text, data)
+
+
 def _walk(root: Path) -> Iterable[Path]:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
@@ -129,9 +145,14 @@ def load_inputs(paths: Sequence[Union[str, Path]], *, max_files: int = 200,
             if len(out) >= max_files:
                 return out
             try:
-                if file.stat().st_size > max_file_bytes:
+                if file.stat().st_size > max_file_bytes * (10 if file.suffix.lower() in MODEL_EXT else 1):
                     continue
-                text = bytes_to_text(file.name, file.read_bytes())
+                raw = file.read_bytes()
+                model = model_input(f"F{len(out) + 1}", rel.as_posix(), raw)
+                if model:
+                    out.append(model)
+                    continue
+                text = bytes_to_text(file.name, raw)
             except OSError:
                 continue
             if text and text.strip():
@@ -144,6 +165,10 @@ def load_bytes(items: Sequence[Tuple[str, bytes]], *, max_files: int = 200) -> L
     out: List[InputFile] = []
     for name, data in items[:max_files]:
         clean = safe_relpath(name, strict=False) or "upload.txt"
+        model = model_input(f"F{len(out) + 1}", clean, data)
+        if model:
+            out.append(model)
+            continue
         text = bytes_to_text(clean, data)
         if text and text.strip():
             out.append(InputFile(f"F{len(out) + 1}", clean, text))

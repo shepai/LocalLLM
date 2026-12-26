@@ -1,8 +1,8 @@
 """Chat modes: which models, effort, instructions and tools each kind of chat uses.
 
-Each mode has a `full` and a `lite` model set. For each role (model, fast_model, vision_model)
-the full model is used if it's downloaded, else the lite one if that's downloaded, else the full
-one (and `missing` says what to pull).
+Each mode has a `full`, an optional `mid` and a `lite` model set. For each role (model,
+fast_model, vision_model) the full model is used if it's downloaded, else the mid one, else the
+lite one, else the full one (and `missing` says what to pull).
 """
 from __future__ import annotations
 
@@ -20,7 +20,8 @@ from ..config import EFFORTS
 
 BUILTIN = Path(__file__).parent / "modes.toml"
 ROLES = ("model", "fast_model", "vision_model")
-TOOLS = ("web", "papers", "openscad")
+TOOLS = ("web", "papers", "openscad", "python")
+DESIGN_TOOLS = ("auto", "openscad", "python")
 
 
 @dataclass
@@ -35,12 +36,15 @@ class Mode:
     num_ctx: Optional[int] = None    # context length for this mode's models (None = the config's)
     full: Dict[str, str] = field(default_factory=dict)
     lite: Dict[str, str] = field(default_factory=dict)
+    design_tool: str = "auto"        # 3D design: "auto", "openscad" or "python"
+    mid: Dict[str, str] = field(default_factory=dict)   # for ~12 GB GPUs
 
     def uses(self, tool: str) -> bool:
         return tool in self.tools
 
     def all_models(self, tier: str = "both") -> List[str]:
-        sets = [self.full, self.lite] if tier == "both" else [self.full if tier == "full" else self.lite]
+        sets = {"both": [self.full, self.lite], "all": [self.full, self.mid, self.lite], "full": [self.full],
+                "lite": [self.lite], "mid": [self.mid or self.lite]}[tier]
         out: List[str] = []
         for s in sets:
             for role in ROLES:
@@ -52,7 +56,7 @@ class Mode:
 @dataclass
 class Resolved:
     models: Dict[str, str]          # role -> model to use
-    tiers: Dict[str, str]           # role -> "full" | "lite" | "missing" | "unknown"
+    tiers: Dict[str, str]           # role -> "full" | "mid" | "lite" | "missing" | "unknown"
     missing: List[str]              # full models to pull (when neither full nor lite is there)
 
     @property
@@ -62,6 +66,8 @@ class Resolved:
             return "full"
         if "missing" in values:
             return "missing"
+        if values <= {"mid"}:
+            return "mid"
         return "lite" if values <= {"lite"} else "mixed"
 
 
@@ -76,14 +82,26 @@ def resolve(mode: Mode, installed: Optional[Iterable[str]]) -> Resolved:
     tiers: Dict[str, str] = {}
     missing: List[str] = []
     have = list(installed) if installed is not None else None
+    # prefer a whole tier that's fully downloaded, so models of one size are used together
+    complete: Optional[Tuple[str, Dict[str, str]]] = None
+    if have is not None:
+        for tier_name, s in (("full", mode.full), ("mid", mode.mid), ("lite", mode.lite)):
+            if s and all(_installed(v, have) for v in s.values()):
+                complete = (tier_name, s)
+                break
     for role in ROLES:
-        full, lite = mode.full.get(role), mode.lite.get(role)
-        if not full and not lite:
+        if complete and complete[1].get(role):
+            models[role], tiers[role] = complete[1][role], complete[0]
+            continue
+        full, mid, lite = mode.full.get(role), mode.mid.get(role), mode.lite.get(role)
+        if not full and not lite and not mid:
             continue
         if have is None:
             models[role], tiers[role] = (full or lite), "unknown"  # type: ignore[assignment]
         elif full and _installed(full, have):
             models[role], tiers[role] = full, "full"
+        elif mid and _installed(mid, have):
+            models[role], tiers[role] = mid, "mid"
         elif lite and _installed(lite, have):
             models[role], tiers[role] = lite, "lite"
         else:
@@ -142,14 +160,18 @@ def load_modes(path: Optional[Union[str, Path]] = None) -> ModeSet:
             raise ValueError(f"{p}: mode {mid!r} has unknown tools {bad}; known: {', '.join(TOOLS)}")
         full = {k: str(v) for k, v in (m.get("full") or {}).items() if k in ROLES and v}
         lite = {k: str(v) for k, v in (m.get("lite") or {}).items() if k in ROLES and v}
-        if "model" not in full and "model" not in lite:
+        middle = {k: str(v) for k, v in (m.get("mid") or {}).items() if k in ROLES and v}
+        if "model" not in full and "model" not in lite and "model" not in middle:
             raise ValueError(f"{p}: mode {mid!r} needs a model in [modes.{mid}.full]")
         num_ctx = m.get("num_ctx")
         if num_ctx is not None and (not isinstance(num_ctx, int) or num_ctx < 1024):
             raise ValueError(f"{p}: mode {mid!r} num_ctx must be a whole number >= 1024")
+        design_tool = str(m.get("design_tool", "auto"))
+        if design_tool not in DESIGN_TOOLS:
+            raise ValueError(f"{p}: mode {mid!r} design_tool must be one of {', '.join(DESIGN_TOOLS)}")
         modes[mid] = Mode(mid, m.get("name", mid.title()), m.get("description", ""), effort, tools,
                           (m.get("prompt") or "").strip(), bool(m.get("write_files", False)), num_ctx,
-                          full, lite)
+                          full, lite, design_tool, middle)
     default = data.get("default", next(iter(modes)))
     if default not in modes:
         default = next(iter(modes))

@@ -224,7 +224,7 @@ CAD_DESCRIBE_SCHEMA = {
 
 CAD_CHECK_SYSTEM = """You check a 3D-printable part against what the user asked for. A reviewer who had
 NOT seen the request looked at the renders and described what they saw; you also get the exact
-measurements and the OpenSCAD code. Decide whether the part is what was asked for. Trust the
+measurements and the code that builds it. Decide whether the part is what was asked for. Trust the
 reviewer's description over the code and its comments: if the request is a torus and the reviewer
 sees a cylinder or a washer, it's wrong. Report concrete, fixable problems only: wrong overall
 shape, missing or extra features, wrong sizes or proportions (use the measurements), parts that
@@ -309,3 +309,62 @@ Shapes you can use (millimetres):
 
 Same rules as before: "add" joins a part on, "subtract" cuts it out of everything before it,
 "at" moves it, "rotate" turns it first. Reply with the whole updated plan in the same JSON format."""
+
+
+# --- 3D design with Python (shep_mesh on manifold3d) -----------------------------------------
+_PY_RULES = """Write ONE Python script that builds the part and saves it as an STL. It runs in a folder
+holding SHEP's helper module shep_mesh and any attached STL files. Start with
+    from shep_mesh import *
+which gives you these (plus math and numpy as np):
+{helpers}
+
+How solids work (manifold3d Manifold objects, exact booleans):
+- a + b joins, a - b cuts b away, a ^ b keeps the overlap. union(...), difference(a, ...) also work.
+- s.translate((x, y, z)), s.rotate((rx, ry, rz)) in degrees about the origin, s.scale((sx, sy, sz)),
+  s.mirror((nx, ny, nz)). These return new solids.
+- Cut holes with cylinders a little longer than the material (e.g. h + 1, moved down 0.5) so no skin
+  is left. Rounded/organic forms: hull() of spheres and cylinders, revolve() a profile, or
+  polygon_extrude() an outline. Patterns: for loops, linear_array(), circular_array().
+- Raw surfaces (lofts, lattices, maths-defined shapes) can be built with numpy as vertices and faces
+  and saved with save_mesh(vertices, faces). Keep them closed and consistently wound.
+- Attached STL files: load_stl("name.stl") gives a solid you can cut, combine and move (it must be
+  watertight); load_triangles("name.stl") gives its triangles as an (N, 3, 3) array to edit, then
+  save_triangles(tris). Keep the original's size and position unless asked to change them.
+
+Rules:
+- Millimetres, Z up. The part sits on the build plate (z >= 0); on_plate(part) does that.
+- Key dimensions as named variables at the top with short comments. Real parts (servos, bearings,
+  screws, boards) use the research notes' dimensions; mark guesses with  # assumed
+- Add about 0.2-0.4 mm clearance where parts fit together.
+- End with save(part) (or save(part, "name") for extra parts). Nothing is kept unless saved.
+- Only import math, numpy, manifold3d and shep_mesh (and small standard modules such as itertools).
+  No file, network or system access: the script is checked and refused otherwise.
+- Begin with a comment naming the shape and how it's built, e.g. # torus: torus(R=30, r=8)"""
+
+CAD_PY_WRITE_SYSTEM = """{voice}
+
+Build the user's 3D-printable part in Python.
+
+""" + _PY_RULES + """
+
+Think about the shape first: list its main bodies and features, where each sits, then build them
+one at a time and combine. Reply with the script in a single ```python block and nothing else.
+Today's date is {today}."""
+
+CAD_PY_FIX_SYSTEM = """{voice}
+
+This Python design script failed. Fix the error without changing what the part should be.
+
+""" + _PY_RULES + """
+
+Reply with the whole corrected script in a single ```python block and nothing else."""
+
+CAD_PY_REVISE_SYSTEM = """{voice}
+
+Improve this Python design script so it fixes the problems found when the renders were checked.
+Keep everything that already works. If the overall shape is wrong, rebuild that part of it rather
+than patching around it.
+
+""" + _PY_RULES + """
+
+Reply with the whole updated script in a single ```python block and nothing else."""

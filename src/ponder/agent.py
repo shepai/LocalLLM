@@ -202,6 +202,7 @@ class Researcher:
         papers: Optional[SearchBackend] = None,
         openscad: Any = None,
         on_token: Optional[TokenHandler] = None,
+        pymesh: Any = None,
     ):
         self.config = config or Config()
         c = self.config
@@ -209,6 +210,7 @@ class Researcher:
         self.mode = mode                  # chat mode (prompt, tools); None = plain assistant
         self._papers = papers             # paper search for research mode (created lazily)
         self._openscad = openscad         # OpenSCAD runner for 3D design mode (created lazily)
+        self._pymesh = pymesh             # Python mesh-script runner for 3D design mode (created lazily)
         self.on_token = on_token          # on_token(text, reset): the final answer as it's written
         self.llm = llm or OllamaClient(
             c.ollama_url, timeout=c.request_timeout, num_ctx=c.num_ctx, keep_alive=c.keep_alive
@@ -246,6 +248,16 @@ class Researcher:
             from .cad import OpenSCAD
             self._openscad = OpenSCAD()
         return self._openscad
+
+    @property
+    def pymesh(self) -> Any:
+        if self._pymesh is None:
+            from .mesh import PythonMesh
+            self._pymesh = PythonMesh()
+        return self._pymesh
+
+    def _designs(self) -> bool:
+        return self._uses("openscad") or self._uses("python")
 
     # ----- LLM wrappers ----------------------------------------------------------
     def _today(self) -> str:
@@ -310,7 +322,7 @@ class Researcher:
     def route(self, question: str, history: Optional[List[Message]] = None) -> Tuple[str, str]:
         """Return (mode, standalone question)."""
         forced = self.config.force_mode if self.config.force_mode in ("direct", "research") else None
-        if forced and not history and not self.files and not self._uses("openscad"):
+        if forced and not history and not self.files and not self._designs():
             return forced, question  # nothing to resolve, skip the call
         if history:
             user = (f"Conversation so far:\n{render_history(history, self.persona.name)}\n\n"
@@ -319,7 +331,7 @@ class Researcher:
             user = f"Latest message: {question}"
         if self.files:
             user += f"\n\nThe user attached these files:\n{describe_inputs(self.files)}"
-        design = self._uses("openscad")
+        design = self._designs()
         system = P.ROUTE_SYSTEM.format(today=self._today(), name=self.persona.name,
                                        creator=self.persona.creator or "its creator")
         schema = P.ROUTE_SCHEMA
@@ -731,9 +743,12 @@ class Researcher:
         coder = c.model_for("writer")
         problems: List[str] = []
         attached_scad = [f for f in self.files if f.path.lower().endswith(".scad")]
+        attached_stl = [f for f in self.files if f.data and f.path.lower().endswith(".stl")]
         editing = bool(attached_scad)
         extra_files = {f.path: f.text for f in attached_scad}
-        name = design_name(original, attached_scad[0].path if attached_scad else None)
+        name = design_name(original, (attached_scad or attached_stl)[0].path if (attached_scad or attached_stl) else None)
+        tool = self._design_tool(original + " " + question, bool(attached_scad), bool(attached_stl))
+        self.trace.log("design", "building it with " + ("Python (shep_mesh)" if tool == "python" else "OpenSCAD"))
 
         # 1. look up real dimensions/specs and docs, if the request needs them
         notes_text = "(no notes)"
@@ -761,6 +776,8 @@ class Researcher:
         parts_system = P.CAD_PARTS_SYSTEM.format(voice=voice, shapes=shapes, today=self._today())
         parts_revise = P.CAD_PARTS_REVISE_SYSTEM.format(voice=voice, shapes=shapes)
         brief = self._with_files(question, f"{convo}Request: {question}\n\nResearch notes:\n{notes_text}")
+        if tool == "python":
+            return self.design_python(original, question, brief, notes_text, name, start, problems)
 
         def clean(code: str) -> str:
             if editing:
@@ -823,6 +840,9 @@ class Researcher:
             if render_i is not None and render_i.ok:
                 compiled.append((code_i, render_i, plan if code_i == d else None))
                 self.trace.log("design", f"compiled{label}: {render_i.measurements()}")
+        if not compiled and self._uses("python") and self.pymesh.available:
+            self.trace.log("design", "OpenSCAD couldn't build it: trying Python instead")
+            return self.design_python(original, question, brief, notes_text, name, start, problems)
         if not compiled:
             code, render = last
             problems.append("The design still doesn't compile: "
@@ -889,6 +909,137 @@ class Researcher:
         return self._finish_design(original, None, standalone(code), render, start, problems, notes_text, review,
                                    name, question)
 
+    def _design_tool(self, text: str, has_scad: bool, has_stl: bool) -> str:
+        """OpenSCAD or Python? STL edits and "use python" go to Python; .scad edits and "openscad"
+        to OpenSCAD; otherwise the mode's design_tool, falling back to whichever is installed."""
+        import re as _re
+        py_on = self._uses("python")
+        scad_on = self._uses("openscad")
+        low = text.lower()
+        if py_on and has_stl and not has_scad:
+            return "python"
+        if py_on and _re.search(r"\b(python|trimesh|manifold3d|manifold|numpy|stl script)\b", low):
+            return "python"
+        if not py_on or has_scad or _re.search(r"\b(openscad|\.scad)\b", low):
+            return "openscad"
+        pref = getattr(self.mode, "design_tool", "auto")
+        if pref == "python" and self.pymesh.available:
+            return "python"
+        if (not scad_on or not self.openscad.available) and self.pymesh.available:
+            return "python"
+        return "openscad" if scad_on else "python"
+
+    def _py_from(self, system: str, user: str, temperature: float) -> Optional[str]:
+        from .mesh import extract_python
+        reply = self._ask("design", self.config.model_for("writer"), system, user, temperature=temperature,
+                          think=self.config.thinks("write"))
+        return extract_python(reply)
+
+    def _run_py(self, code: str, inputs: Dict[str, bytes], fix_system: str, brief: str, attempts: int,
+                label: str = "") -> Tuple[str, Any]:
+        """Run the script and render its STL, asking the coder to fix errors. Returns (code, render)."""
+        render = None
+        for attempt in range(attempts + 1):
+            self.trace.log("design", f"running the script{label}" + (f" (fix {attempt})" if attempt else ""))
+            render = self.pymesh.render(code, inputs)
+            if render.ok or attempt == attempts:
+                break
+            errs = "\n".join(render.errors[-14:])
+            self.trace.log("design", f"script error: {(render.errors or ['?'])[-1][:160]}")
+            fixed = self._py_from(fix_system, f"{brief}\n\nScript:\n```python\n{code}```\n\nError:\n{errs}", 0.2)
+            code = fixed or code
+        return code, render
+
+    def design_python(self, original: str, question: str, brief: str, notes_text: str, name: str,
+                      start: float, problems: List[str]) -> Result:
+        """3D design with a Python script (shep_mesh on manifold3d): write, run, fix, render, check
+        with the blind reviewer, revise. Also edits attached STL files."""
+        from .mesh import describe_stl, helper_docs
+        c = self.config
+        pm = self.pymesh
+        stls = {f.path: f.data for f in self.files if f.data and f.path.lower().endswith(".stl")}
+        if not pm.available:
+            problems.append("The Python mesh tools aren't installed. In SHEP's environment run:  "
+                            "pip install manifold3d numpy   then start SHEP again.")
+            self.trace.log("design", "manifold3d isn't installed: can't run Python designs")
+            return self._finish_design(original, "I need the Python mesh tools for this, and they aren't installed. "
+                                       "In the terminal where you run SHEP, run `pip install manifold3d numpy`, "
+                                       "restart SHEP and ask again.", None, None, start, problems,
+                                       name=name, question=question, lang="python")
+        voice = self.persona.voice() + self._mode_prompt()
+        helpers = helper_docs()
+        write_system = P.CAD_PY_WRITE_SYSTEM.format(voice=voice, today=self._today(), helpers=helpers)
+        fix_system = P.CAD_PY_FIX_SYSTEM.format(voice=voice, helpers=helpers)
+        revise_system = P.CAD_PY_REVISE_SYSTEM.format(voice=voice, helpers=helpers)
+        if stls:
+            from pathlib import PurePosixPath
+            listing = "\n".join("- " + describe_stl(PurePosixPath(p).name, d) for p, d in stls.items())
+            brief += ("\n\nAttached STL files, in the script's folder (open them by these names):\n" + listing)
+            stls = {PurePosixPath(p).name: d for p, d in stls.items()}
+
+        n = max(1, c.design_candidates)
+        temps = ([0.2, 0.6, 0.9, 1.0] + [1.0] * n)[:n]
+        drafts: List[str] = []
+        for i, temp in enumerate(temps):
+            self.trace.log("design", "writing the Python script" + (f" (draft {i + 1} of {n})" if n > 1 else ""))
+            code = self._py_from(write_system, brief, temp + 0.1)
+            if code:
+                drafts.append(code)
+        if not drafts:
+            return self._finish_design(original, "I couldn't write a design script for that. Could you describe "
+                                       "the part in more detail?", None, None, start, problems, name=name,
+                                       question=question, lang="python")
+        compiled: List[Tuple[str, Any, Any]] = []
+        last: Tuple[str, Any] = (drafts[-1], None)
+        for i, d in enumerate(drafts):
+            label = f" draft {i + 1}" if len(drafts) > 1 else ""
+            attempts = c.design_fix_attempts if len(drafts) == 1 else min(2, c.design_fix_attempts)
+            code_i, render_i = self._run_py(d, stls, fix_system, brief, attempts, label)
+            last = (code_i, render_i)
+            if render_i is not None and render_i.ok:
+                compiled.append((code_i, render_i, None))
+                self.trace.log("design", f"built{label}: {render_i.measurements()}")
+        if not compiled:
+            code, render = last
+            problems.append("The script still fails: " + ("; ".join((render.errors if render else [])[-2:]) or "?"))
+            return self._finish_design(original, None, code, render, start, problems, notes_text, {}, name,
+                                       question, lang="python")
+        code, render, _ = compiled[0]
+        if len(compiled) > 1:
+            code, render, _ = self._pick_best(question, compiled, lang="python")
+
+        review: Dict[str, Any] = {}
+        checks_left = c.design_checks
+        while checks_left > 0 and render.images:
+            checks_left -= 1
+            review = self._check_design(question, notes_text, code, render, lang="python")
+            review["final_checked"] = True
+            if review.get("matches") or not review.get("problems"):
+                break
+            issues = "\n".join(f"- {p}" for p in review.get("problems", []))
+            seen = review.get("seen") or {}
+            looks = f"\n\nWhat it currently looks like: {seen.get('shape', '')}. {seen.get('description', '')}" if seen else ""
+            self.trace.log("design", f"revising ({len(review.get('problems', []))} issue(s))")
+            revised = None
+            for temp in (0.3, 0.8):
+                out = self._py_from(revise_system, f"{brief}\n\nCurrent script:\n```python\n{code}```\n\n"
+                                    f"Measurements: {render.measurements()}{looks}\n\nProblems found:\n{issues}", temp)
+                if out and not _same_python(out, code):
+                    revised = out
+                    break
+            if not revised:
+                self.trace.log("design", "couldn't produce a different version")
+                break
+            new_code, new_render = self._run_py(revised, stls, fix_system, brief, c.design_fix_attempts)
+            if new_render is None or not new_render.ok:
+                problems.append("A revision didn't run, so the files are from the last version that did.")
+                break
+            code, render = new_code, new_render
+            review["final_checked"] = False
+            self.trace.log("design", f"built: {render.measurements()}")
+        return self._finish_design(original, None, code, render, start, problems, notes_text, review, name,
+                                   question, lang="python")
+
     def _describe(self, render: Any) -> Optional[Dict[str, Any]]:
         """The vision model says what it sees, without being told what it's meant to be."""
         c = self.config
@@ -903,7 +1054,8 @@ class Researcher:
         self.trace.log("look", f"sees: {seen.get('shape', '?')}. {seen.get('description', '')}"[:300])
         return seen
 
-    def _check_design(self, question: str, notes_text: str, code: str, render: Any) -> Dict[str, Any]:
+    def _check_design(self, question: str, notes_text: str, code: str, render: Any,
+                      lang: str = "openscad") -> Dict[str, Any]:
         c = self.config
         seen = self._describe(render)
         if seen:
@@ -913,7 +1065,7 @@ class Researcher:
             self.trace.log("check", "no vision model: checking the code and measurements only")
             looked = "(No images available: judge from the code and measurements.)"
         user = (f"Request: {question}\n\n{looked}\n\nMeasurements: {render.measurements()}\n\n"
-                f"Relevant specs:\n{notes_text}\n\nOpenSCAD code:\n```openscad\n{code}```")
+                f"Relevant specs:\n{notes_text}\n\n{_LANG[lang]}:\n```{lang}\n{code}```")
         review = self._ask_json("check", c.model_for("judge"), P.CAD_CHECK_SYSTEM, user, P.CAD_CHECK_SCHEMA,
                                 temperature=0.2, think=c.thinks("judge"), max_tokens=600)
         review.setdefault("problems", [])
@@ -924,12 +1076,13 @@ class Researcher:
                        review=review)
         return review
 
-    def _pick_best(self, question: str, compiled: List[Tuple[str, Any, Any]]) -> Tuple[str, Any, Any]:
+    def _pick_best(self, question: str, compiled: List[Tuple[str, Any, Any]],
+                   lang: str = "openscad") -> Tuple[str, Any, Any]:
         seen = [self._describe(r) for _, r, _ in compiled]
         listing = "\n\n".join(
             f"Candidate {i + 1}: measured {r.measurements()}.\n"
             + (f"A reviewer who didn't know the request saw: {json.dumps(s)}" if s else
-               f"Code:\n```openscad\n{code[:3000]}```")
+               f"Code:\n```{lang}\n{code[:3000]}```")
             for i, ((code, r, _p), s) in enumerate(zip(compiled, seen)))
         data = self._ask_json("check", self.config.model_for("judge"), P.CAD_PICK_SYSTEM,
                               f"Request: {question}\n\n{listing}", P.CAD_PICK_SCHEMA, temperature=0.1)
@@ -943,14 +1096,19 @@ class Researcher:
     def _finish_design(self, original: str, answer: Optional[str], code: Optional[str], render: Any,
                        start: float, problems: List[str], notes_text: str = "",
                        review: Optional[Dict[str, Any]] = None, name: str = "design",
-                       question: str = "") -> Result:
+                       question: str = "", lang: str = "openscad") -> Result:
         c = self.config
         out: List[OutputFile] = []
         if code:
-            out.append(OutputFile(f"{name}.scad", code))
+            out.append(OutputFile(f"{name}.{'py' if lang == 'python' else 'scad'}", code))
+            if lang == "python":
+                from .mesh import HELPER
+                out.append(OutputFile("shep_mesh.py", HELPER.read_text(encoding="utf-8")))
         if render is not None and render.ok:
             if render.stl:
                 out.append(OutputFile(f"{name}.stl", data=render.stl))
+            for part, data in (getattr(render, "parts", None) or {}).items():
+                out.append(OutputFile(f"{part}.stl", data=data))
             for view, png in render.images.items():
                 out.append(OutputFile(f"renders/{name}_{view}.png", data=png))
         wrong = bool(review and review.get("final_checked") and not review.get("matches") and review.get("problems"))
@@ -962,17 +1120,20 @@ class Researcher:
                       if review and not review.get("matches") else "")
             user = (f"Request: {question}\n\nMeasurements: {facts}\n\nResearch notes:\n{notes_text}\n\n"
                     f"Files: {', '.join(f.path for f in out) or 'none'}\n\n"
-                    f"Final OpenSCAD code:\n```openscad\n{code}```\n\n{status}\n"
-                    f"Issues from the last check: {json.dumps(left)}\n"
+                    f"Final {_LANG[lang]}:\n```{lang}\n{code}```\n\n{status}\n"
+                    + (f"(To re-run or tweak it: pip install manifold3d numpy, then python {name}.py next to "
+                       "shep_mesh.py; it saves into out/.)\n" if lang == "python" else "")
+                    + f"Issues from the last check: {json.dumps(left)}\n"
                     f"Other problems: {json.dumps(problems)}")
             answer = self._ask("write", c.model_for("writer"),
                                P.CAD_ANSWER_SYSTEM.format(voice=self.persona.voice() + self._mode_prompt(),
                                                           today=self._today()),
                                user, temperature=0.3, think=c.thinks("write"), stream=True)
             from .cad import extract_scad
-            if extract_scad(answer) and "```" in answer:  # keep the chat tidy: code lives in the file
+            if (extract_scad(answer) or lang == "python") and "```" in answer:  # code lives in the file
                 import re as _re
-                answer = _re.sub(r"```.*?```", f"(see `{name}.scad`)", answer, flags=_re.S)
+                answer = _re.sub(r"```(?:openscad|scad|python|py)\b.*?```",
+                                 f"(see `{name}.{'py' if lang == 'python' else 'scad'}`)", answer, flags=_re.S)
         text, sources = renumber_citations(answer, self.pad.notes, self.files)
         if wrong:  # never let the write-up claim success when the check said otherwise
             issues = "; ".join(str(p).rstrip(".") for p in review.get("problems", [])[:3])  # type: ignore[union-attr]
@@ -983,6 +1144,17 @@ class Researcher:
         return Result(original, text, "design", sources, 1, list(self.pad.notes), [], review or {},
                       self.trace, c.effort, elapsed, out, [f.path for f in self.files], problems,
                       self.mode.id if self.mode else "")
+
+
+_LANG = {"openscad": "OpenSCAD code", "python": "Python script"}
+
+
+def _same_python(a: str, b: str) -> bool:
+    import re as _re
+
+    def norm(s: str) -> str:
+        return _re.sub(r"\s+", "", _re.sub(r"#[^\n]*", "", s))
+    return norm(a) == norm(b)
 
 
 def ask(question: str, history: Optional[List[Message]] = None, effort: str = "medium",

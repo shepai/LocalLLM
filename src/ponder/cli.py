@@ -154,13 +154,14 @@ def _models_table(cfg: Config, mode_id: Optional[str] = None) -> int:
         if mode_id and mode.id != mode_id:
             continue
         res = resolve(mode, have)
-        state = {"full": "using full models", "lite": "using lite models", "mixed": "using a mix of full and lite",
-                 "missing": "models missing"}.get(res.tier, res.tier)
+        state = {"full": "using full models", "mid": "using mid models", "lite": "using lite models",
+                 "mixed": "using a mix of tiers", "missing": "models missing"}.get(res.tier, res.tier)
         print(f"\n{mode.name} ({mode.id}) — {state}")
-        print(f"  {'role':<13}{'full':<28}{'lite':<28}")
+        print(f"  {'role':<13}{'full':<26}{'mid':<26}{'lite':<26}")
         for role in ROLES:
-            if mode.full.get(role) or mode.lite.get(role):
-                print(f"  {role:<13}{mark(mode.full.get(role)):<28}{mark(mode.lite.get(role)):<28}")
+            if mode.full.get(role) or mode.mid.get(role) or mode.lite.get(role):
+                print(f"  {role:<13}{mark(mode.full.get(role)):<26}{mark(mode.mid.get(role)):<26}"
+                      f"{mark(mode.lite.get(role)):<26}")
         if res.missing:
             missing_any = True
             print("  needs: " + "  ".join(f"ollama pull {m}" for m in res.missing))
@@ -178,10 +179,10 @@ def _models_table(cfg: Config, mode_id: Optional[str] = None) -> int:
                           f"{res.models['model']} for every step so nothing swaps (~{one:.1f} GB)")
                 else:
                     print(f"  ~{need:.1f} GB: bigger than your {vram:.0f} GB GPU, so part runs on the CPU "
-                          f"(slow). The lite models are a better fit: shep models pull --lite")
+                          f"(slow). Smaller models fit better: shep models pull --mid  (or --lite)")
     print(f"\n(modes from {modes.source})")
     if missing_any:
-        print("Download everything with:  shep models pull        (or: shep models pull --lite)")
+        print("Download everything with:  shep models pull   (or --mid for ~12 GB GPUs, --lite for smaller)")
     return 0
 
 
@@ -194,13 +195,17 @@ def _check(cfg: Config) -> int:
     from .cad import find_openscad
     scad = find_openscad()
     print(f"openscad {scad or 'not found — install it from https://openscad.org for 3D design mode'}")
+    from .mesh import PythonMesh
+    print("python   " + ("manifold3d found: 3D design can write Python and edit STL files" if PythonMesh().available
+                         else "manifold3d not found — for Python designs and STL editing: pip install manifold3d numpy"))
     return 0
 
 
 def _cmd_models(argv: List[str]) -> int:
     p = argparse.ArgumentParser(prog="ponder models", description="See and download each mode's models.")
     p.add_argument("action", nargs="?", choices=["list", "pull"], default="list")
-    p.add_argument("--lite", action="store_true", help="pull the lite (smaller) models instead of the full ones")
+    p.add_argument("--mid", action="store_true", help="pull the mid models, sized for ~12 GB GPUs")
+    p.add_argument("--lite", action="store_true", help="pull the lite (smallest) models instead of the full ones")
     p.add_argument("--both", action="store_true", help="pull both full and lite models")
     p.add_argument("--mode", help="only this mode")
     p.add_argument("--ollama-url", default=Config.ollama_url)
@@ -213,7 +218,7 @@ def _cmd_models(argv: List[str]) -> int:
     if args.mode and args.mode not in modes.modes:
         print(f"ponder: no mode {args.mode!r}; modes are {', '.join(modes.ids())}", file=sys.stderr)
         return 2
-    tier = "both" if args.both else ("lite" if args.lite else "full")
+    tier = "both" if args.both else ("lite" if args.lite else ("mid" if args.mid else "full"))
     names = modes.models_to_pull(tier, args.mode)
     client = OllamaClient(cfg.ollama_url, timeout=30)
     try:

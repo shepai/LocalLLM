@@ -511,7 +511,7 @@ class GuiApp:
         self.write_files.set(bool(m.get("write_files")))
         tier = str(m.get("tier") or "")
         self.tier_lbl.configure(text={"missing": "models missing: shep models pull", "lite": "lite models",
-                                      "mixed": "some lite models"}.get(tier, ""))
+                                      "mid": "mid models", "mixed": "some smaller models"}.get(tier, ""))
         if save:
             self.refresh_chats()
 

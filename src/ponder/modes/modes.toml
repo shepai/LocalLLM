@@ -2,14 +2,16 @@
 # ------------------------------------------------------------------------------
 # Each chat has a mode. A mode picks the models, the default effort, extra instructions and tools.
 #
-# Every mode lists two model sets:
-#   full  -- the better models (used by default)
-#   lite  -- smaller models for less powerful PCs
-# For each role SHEP uses the full model if it's downloaded, otherwise the lite one if that's
-# downloaded, otherwise it asks you to pull the full one.
+# Every mode lists up to three model sets:
+#   full  -- the best models (used by default; the 30B ones want 24 GB of GPU memory)
+#   mid   -- sized for a ~12 GB GPU such as an RTX 3060 12 GB
+#   lite  -- the smallest, for less powerful PCs
+# For each role SHEP uses the full model if it's downloaded, otherwise the mid one, otherwise the
+# lite one, otherwise it asks you to pull the full one.
 #
 #   shep models              what's downloaded and what each mode will use
 #   shep models pull         download the full set      (add --mode cad for just one mode)
+#   shep models pull --mid   download the mid set
 #   shep models pull --lite  download the lite set
 #
 # num_ctx: how much text the models can see at once. Bigger needs more VRAM (and the same model
@@ -35,6 +37,10 @@ prompt = ""
 model = "qwen3:14b"        # 9.3 GB
 fast_model = "qwen3:8b"    # 5.2 GB
 
+[modes.chat.mid]
+model = "qwen3:14b"
+fast_model = "qwen3:4b"
+
 [modes.chat.lite]
 model = "qwen3:4b"         # 2.5 GB
 fast_model = "qwen3:1.7b"  # 1.4 GB
@@ -42,11 +48,15 @@ fast_model = "qwen3:1.7b"  # 1.4 GB
 
 [modes.cad]
 name = "3D design"
-description = "Designs and edits OpenSCAD models, looks up specs, renders and checks its work"
+description = "Designs 3D-printable parts in OpenSCAD or Python, edits STL files, renders and checks its work"
 effort = "medium"
-tools = ["web", "openscad"]
+# openscad: parametric .scad designs. python: Python scripts (shep_mesh on manifold3d) that build
+# or edit STL files; needs  pip install manifold3d numpy. Remove "python" to turn scripts off.
+tools = ["web", "openscad", "python"]
+# auto: OpenSCAD unless you attach an STL, ask for Python, or OpenSCAD can't build it
+design_tool = "auto"
 write_files = true
-prompt = """You are in 3D design mode. You design parametric models in OpenSCAD for 3D printing.
+prompt = """You are in 3D design mode. You design parametric models for 3D printing.
 Work in millimetres. Put the key dimensions as named variables at the top so they're easy to
 change. Use real dimensions for real parts (servos, bearings, screws, boards) from the research
 notes, and say where a dimension is assumed."""
@@ -55,6 +65,11 @@ notes, and say where a dimension is assumed."""
 model = "qwen3-coder:30b"      # 19 GB, writes the OpenSCAD
 fast_model = "qwen3:8b"
 vision_model = "qwen3-vl:8b"   # 6.1 GB, checks the renders
+
+[modes.cad.mid]
+model = "qwen2.5-coder:14b"    # 9 GB: fits a 12 GB GPU, much better than the 7B
+fast_model = "qwen3:4b"
+vision_model = "qwen3-vl:8b"
 
 [modes.cad.lite]
 model = "qwen2.5-coder:7b"     # 4.7 GB
@@ -75,6 +90,10 @@ you're unsure of rather than guessing an API."""
 model = "qwen3-coder:30b"
 fast_model = "qwen3:8b"
 
+[modes.code.mid]
+model = "qwen2.5-coder:14b"
+fast_model = "qwen3:4b"
+
 [modes.code.lite]
 model = "qwen2.5-coder:7b"
 fast_model = "qwen3:4b"
@@ -93,6 +112,10 @@ methods and findings across papers, and note limitations."""
 [modes.research.full]
 model = "qwen3:30b"        # 19 GB MoE, 256K context
 fast_model = "qwen3:8b"
+
+[modes.research.mid]
+model = "qwen3:14b"
+fast_model = "qwen3:4b"
 
 [modes.research.lite]
 model = "qwen3:8b"

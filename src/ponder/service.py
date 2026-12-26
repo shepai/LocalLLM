@@ -34,6 +34,7 @@ class Assistant:
         modes: Optional[ModeSet] = None,
         papers: Optional[SearchBackend] = None,
         openscad: Any = None,
+        pymesh: Any = None,
     ):
         self.config = config or Config()
         c = self.config
@@ -45,6 +46,7 @@ class Assistant:
         self.modes = modes or load_modes()
         self.papers = papers
         self.openscad = openscad
+        self.pymesh = pymesh
         self._installed: Optional[List[str]] = None
         self._installed_at = 0.0
         self._sizes: Optional[Dict[str, int]] = None
@@ -182,8 +184,9 @@ class Assistant:
         if resolved.missing and on_event:
             on_event("models", "not downloaded yet: " + ", ".join(resolved.missing)
                      + " — run `shep models pull`", {})
-        elif resolved.tier in ("lite", "mixed") and on_event:
-            on_event("models", f"using lite models for {chat_mode.name}: "
+        elif resolved.tier in ("lite", "mid", "mixed") and on_event:
+            label = {"mid": "mid", "lite": "lite"}.get(resolved.tier, "a mix of full, mid and lite")
+            on_event("models", f"using {label} models for {chat_mode.name}: "
                      + ", ".join(sorted(set(resolved.models.values()))), {})
         if share_note and on_event:
             on_event("models", share_note, {})
@@ -202,7 +205,7 @@ class Assistant:
             researcher = Researcher(
                 config, llm=self.llm, search=self.search, fetcher=self.fetcher,
                 persona=persona, on_event=on_event, mode=chat_mode,
-                papers=self.papers, openscad=self.openscad, on_token=on_token,
+                papers=self.papers, openscad=self.openscad, pymesh=self.pymesh, on_token=on_token,
             )
             result = researcher.run(question, history, files, output)
             for note in self.check_spill(None):

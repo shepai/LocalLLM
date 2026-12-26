@@ -37,7 +37,9 @@ plan sub-questions + search queries
 pip install -e ".[discord]"      # from the unzipped folder (drop [discord] if you don't need the bot)
 
 shep models pull                 # download the full models for every mode (see "Modes" below)
-shep models pull --lite          # ...or the smaller set, for less powerful PCs
+shep models pull --mid           # ...or the set sized for a ~12 GB GPU (RTX 3060 12 GB)
+shep models pull --lite          # ...or the smallest set, for less powerful PCs
+pip install manifold3d numpy     # optional: Python designs and STL editing in 3D design mode
 shep --check                     # Ollama running? which models each mode will use? OpenSCAD found?
 ```
 
@@ -52,16 +54,16 @@ Every chat has a mode, picked from the dropdown at the top (web page and desktop
 `--mode` on the command line, or `!cad` / `!code` / `!research` / `!chat` on Discord, where the
 channel stays in that mode until you change it.
 
-| mode | for | full models | lite models |
-|---|---|---|---|
-| **Chat** | everyday questions; researches when needed | qwen3:14b + qwen3:8b | qwen3:4b + qwen3:1.7b |
-| **3D design** | designing and editing OpenSCAD models | qwen3-coder:30b, qwen3:8b, vision qwen3-vl:8b | qwen2.5-coder:7b, qwen3:4b, vision qwen3-vl:4b |
-| **Coding** | writing, explaining and fixing code | qwen3-coder:30b + qwen3:8b | qwen2.5-coder:7b + qwen3:4b |
-| **Research** | literature reviews and paper writing | qwen3:30b + qwen3:8b | qwen3:8b + qwen3:4b |
+| mode | for | full models | mid models (~12 GB GPU) | lite models |
+|---|---|---|---|---|
+| **Chat** | everyday questions; researches when needed | qwen3:14b + qwen3:8b | qwen3:14b + qwen3:4b | qwen3:4b + qwen3:1.7b |
+| **3D design** | designing parts in OpenSCAD or Python, editing STLs | qwen3-coder:30b, qwen3:8b, vision qwen3-vl:8b | qwen2.5-coder:14b, qwen3:4b, vision qwen3-vl:8b | qwen2.5-coder:7b, qwen3:4b, vision qwen3-vl:4b |
+| **Coding** | writing, explaining and fixing code | qwen3-coder:30b + qwen3:8b | qwen2.5-coder:14b + qwen3:4b | qwen2.5-coder:7b + qwen3:4b |
+| **Research** | literature reviews and paper writing | qwen3:30b + qwen3:8b | qwen3:14b + qwen3:4b | qwen3:8b + qwen3:4b |
 
-**Full or lite.** SHEP uses the full models by default. For each model it falls back to the lite one
-only if the full one isn't downloaded, so `shep models pull --lite` on a smaller PC just works, and
-a mix is fine too. `shep models` shows what's downloaded and what each mode will use; the web page
+**Full, mid or lite.** SHEP uses the full models by default. If a whole tier is downloaded it uses
+that tier; otherwise, for each model, it falls back from full to mid to lite, so
+`shep models pull --mid` or `--lite` on a smaller PC just works, and a mix is fine too. `shep models` shows what's downloaded and what each mode will use; the web page
 shows "lite" or "models missing" next to the mode picker. The 30B models are 19 GB, so they run
 fully on the GPU with 24 GB of VRAM. With less they still run, but slower, because Ollama puts part
 of the model on the CPU. That's the main reason to choose lite.
@@ -87,6 +89,44 @@ of the model on the CPU. That's the main reason to choose lite.
 
 At high and extra effort it writes 2 or 3 drafts, compiles them all, and keeps the one whose blind
 description best matches your request before the check-and-revise rounds.
+
+**Python designs and STL editing.** SHEP can also design in Python, which is better for
+patterns, maths-defined shapes and anything OpenSCAD's language makes awkward, and it can edit STL
+files you attach. Install the mesh tools in SHEP's environment once:
+
+```bash
+pip install manifold3d numpy          # or: pip install -e ".[mesh]"
+shep --check                          # should say "manifold3d found"
+```
+
+The model writes a script using SHEP's helpers (`shep_mesh`: `box`, `cylinder`, `torus`, `tube`,
+`rounded_box`, `polygon_extrude`, `revolve`, `hull`, arrays, cuts, `load_stl`, `save` and more,
+built on [manifold3d](https://github.com/elalish/manifold) for exact booleans). SHEP runs it,
+fixes errors from the traceback, renders the STL itself (no OpenSCAD needed) and puts it through
+the same blind check and revisions. You get `name.py`, `shep_mesh.py` (so the script re-runs on
+its own: `python name.py`), the STL and the renders.
+
+Python is used when you attach an STL ("make this 20% taller", "cut a 3 mm hole through the
+middle"), when you say "use Python", or when OpenSCAD can't build the part. Set
+`design_tool = "python"` for the cad mode in `~/.shep/modes.toml` to always use it.
+
+Scripts are checked before they run: only `math`, `numpy`, `manifold3d`, `shep_mesh` and a few
+standard modules can be imported, there's no file, network or system access (attached STLs are
+the only files a script can open), secrets are removed from its environment, and it's stopped
+after 2 minutes. That contains a model's mistakes, but it isn't a full sandbox. Remove `"python"`
+from the cad mode's `tools` to turn scripts off.
+
+**Which models?** Small models are the main limit on complex parts: they lose track of where
+things are in 3D. The `mid` tier is sized for 12 GB GPUs and uses `qwen2.5-coder:14b` for
+3D design and coding, a clear step up from the lite 7B:
+
+```bash
+shep models pull --mid
+```
+
+It also helps to describe the part as its pieces and where they sit ("a 40 x 20 x 3 plate; two
+standoffs 30 mm apart; a slot down the middle"), use high effort, and iterate in the chat
+("move the hole 5 mm left").
 
 **Shape library.** Small models often get basic shapes wrong when they build them from scratch
 (a torus needs `rotate_extrude`, so they fake it with cylinders). SHEP gives the model tested,
