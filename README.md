@@ -90,6 +90,37 @@ effort, instructions (`prompt`) and tools (`web`, `papers`, `openscad`) for each
 own modes. Delete the file to go back to the defaults. A model you pass yourself (`--model`) beats
 the mode's.
 
+## Speed
+
+Most of the time goes on the GPU, so SHEP tries hard to keep everything on it:
+
+- **No model swapping.** If a mode's main and fast models won't fit in your VRAM together,
+  SHEP uses the main model for every step, so Ollama doesn't keep unloading one to load the
+  other. It tells you when it does this. `shep models` shows whether each mode fits your GPU.
+- **CPU warning.** After each answer SHEP checks whether a model is partly running on the CPU
+  (much slower) and tells you once, with what to do about it.
+- **One context size per mode.** Chat uses 8K and the others 16K, so a model isn't reloaded
+  mid-question. A smaller context also means less VRAM. Override it with `--ctx`.
+- **Fewer calls.** Low effort reads pages without a model call per page. Thinking is off at
+  low and medium effort (it's the slowest part), only the judge and final answer think at high,
+  and everything thinks at extra.
+- **Streaming.** The answer appears word by word in the terminal, web page, desktop app and
+  Discord. Reasoning that a model leaks into its reply is filtered out, even when it isn't tagged.
+- **Timings.** Every step in "How I worked this out" (or `-v` in the terminal) shows when it
+  happened, so you can see where the time goes.
+
+Two Ollama settings help a lot on 8–12 GB cards. They store the context memory at 8-bit, roughly
+halving it. Run these once in PowerShell, then quit Ollama from the tray and reopen it:
+
+```
+setx OLLAMA_FLASH_ATTENTION 1
+setx OLLAMA_KV_CACHE_TYPE q8_0
+```
+
+To see what's happening, run `ollama ps` while SHEP is answering. "100% GPU" is good. A CPU/GPU
+split means that model is too big for your card at this context size: try the lite models or a
+smaller `--ctx`.
+
 ## Themes, saved chats and settings
 
 The web page and the desktop app both have a sidebar with SHEP's logo, **+ New chat**, and every past
@@ -131,9 +162,9 @@ for any message:
 
 | effort | rounds | pages / round | drafts + judge | model "thinking" | good for |
 |---|---|---|---|---|---|
-| `low` | 1 | 3 | none: answers straight from the notes | off | quick lookups |
-| `medium` | up to 2 | 4 | 2 drafters + judge | final answer only | most questions |
-| `high` | up to 3 | 6 | 3 drafters + judge | every stage | things worth checking properly |
+| `low` | 1 | 3 (best excerpts go straight to the writer) | none | off | quick lookups |
+| `medium` | up to 2 | 4 | 2 drafters + judge | off | most questions |
+| `high` | up to 3 | 6 | 3 drafters + judge | judge + final answer | things worth checking properly |
 | `extra` | up to 5 | 10 | 3 drafters + judge | every stage | deep research |
 
 ```bash
@@ -199,6 +230,7 @@ shep "What's the current state of solid-state batteries for EVs?"
 shep "Who made you, and what were your earlier versions?"
 shep --rounds 4 --embed-model nomic-embed-text "Best open-source tactile sensors in 2026?"
 shep --trace run.json "..."     # save every step and every prompt/response for debugging
+shep -v "..."                   # list every step (default: one status line, then the answer streams)
 ```
 
 ## 2. Web page

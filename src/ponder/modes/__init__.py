@@ -32,6 +32,7 @@ class Mode:
     tools: Tuple[str, ...] = ("web",)
     prompt: str = ""
     write_files: bool = False
+    num_ctx: Optional[int] = None    # context length for this mode's models (None = the config's)
     full: Dict[str, str] = field(default_factory=dict)
     lite: Dict[str, str] = field(default_factory=dict)
 
@@ -143,8 +144,12 @@ def load_modes(path: Optional[Union[str, Path]] = None) -> ModeSet:
         lite = {k: str(v) for k, v in (m.get("lite") or {}).items() if k in ROLES and v}
         if "model" not in full and "model" not in lite:
             raise ValueError(f"{p}: mode {mid!r} needs a model in [modes.{mid}.full]")
+        num_ctx = m.get("num_ctx")
+        if num_ctx is not None and (not isinstance(num_ctx, int) or num_ctx < 1024):
+            raise ValueError(f"{p}: mode {mid!r} num_ctx must be a whole number >= 1024")
         modes[mid] = Mode(mid, m.get("name", mid.title()), m.get("description", ""), effort, tools,
-                          (m.get("prompt") or "").strip(), bool(m.get("write_files", False)), full, lite)
+                          (m.get("prompt") or "").strip(), bool(m.get("write_files", False)), num_ctx,
+                          full, lite)
     default = data.get("default", next(iter(modes)))
     if default not in modes:
         default = next(iter(modes))

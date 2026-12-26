@@ -22,7 +22,8 @@ API (send  Authorization: Bearer <token>  if a token is set)
                                     -> newline-delimited JSON events:
                                        {"type": "chat", "chat_id"}          (first)
                                        {"type": "queued", "position": n}
-                                       {"type": "progress", "stage", "message"}   (many)
+                                       {"type": "progress", "stage", "message", "t"}   (many; t = seconds in)
+                                       {"type": "token", "text", "reset"}   (the answer as it's written)
                                        {"type": "result", "answer", "sources", "files", "files_id", ...}
                                        {"type": "error", "message"}
     GET    /api/files/<id>.zip      files SHEP wrote, zipped (no token needed: the id is the key)
@@ -289,7 +290,9 @@ class _Handler(BaseHTTPRequestHandler):
             result = self.server.assistant.ask(
                 question,
                 history,
-                on_event=lambda stage, msg, _d: emit({"type": "progress", "stage": stage, "message": msg}),
+                on_event=lambda stage, msg, d: emit({"type": "progress", "stage": stage, "message": msg,
+                                                     "t": d.get("t")}),
+                on_token=lambda text, reset: emit({"type": "token", "text": text, "reset": reset}),
                 on_queue=lambda pos: emit({"type": "queued", "position": pos}),
                 effort=effort,
                 files=inputs,

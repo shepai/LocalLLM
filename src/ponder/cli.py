@@ -47,7 +47,7 @@ def _add_model_options(p: argparse.ArgumentParser) -> None:
     g.add_argument("--search", choices=["duckduckgo", "searxng"], default=Config.search_backend)
     g.add_argument("--searxng-url", default=Config.searxng_url)
     g.add_argument("--ollama-url", default=Config.ollama_url)
-    g.add_argument("--ctx", type=int, default=Config.num_ctx, help="context length (num_ctx)")
+    g.add_argument("--ctx", type=int, help="context length (num_ctx); default: the mode's (Chat 8192, others 16384)")
     g.add_argument("--no-think", action="store_true", help="turn off the model's built-in thinking")
     g.add_argument("--persona", metavar="FILE", default=os.environ.get("PONDER_PERSONA"),
                    help="persona.toml (or its folder); default is the built-in SHEP")
@@ -59,6 +59,8 @@ def _add_model_options(p: argparse.ArgumentParser) -> None:
 def _config_from(args: argparse.Namespace) -> Config:
     explicit = {role for role in ("model", "fast_model", "judge_model", "writer_model", "vision_model")
                 if getattr(args, role, None)}
+    if args.ctx:
+        explicit.add("num_ctx")
     kwargs = dict(
         model=args.model or Config.model,
         fast_model=args.fast_model,
@@ -70,7 +72,7 @@ def _config_from(args: argparse.Namespace) -> Config:
         search_backend=args.search,
         searxng_url=args.searxng_url,
         ollama_url=args.ollama_url,
-        num_ctx=args.ctx,
+        num_ctx=args.ctx or Config.num_ctx,
         think=not args.no_think,
         persona_path=args.persona,
         force_mode="research" if args.research else "direct" if args.direct else None,
@@ -119,6 +121,7 @@ def _ask_parser() -> argparse.ArgumentParser:
     _add_model_options(p)
     p.add_argument("--trace", metavar="FILE", help="save a JSON trace of every step and LLM call")
     p.add_argument("-q", "--quiet", action="store_true", help="hide progress")
+    p.add_argument("-v", "--verbose", action="store_true", help="list every step instead of one status line")
     p.add_argument("--check", action="store_true", help="check Ollama is running and models are pulled")
     p.add_argument("--version", action="version", version=f"ponder {__version__}")
     return p
@@ -134,6 +137,13 @@ def _models_table(cfg: Config, mode_id: Optional[str] = None) -> int:
         print(e, file=sys.stderr)
         return 1
     modes = load_modes()
+    from .gpu import detect_vram_gb, fits, need_gb
+    vram = detect_vram_gb()
+    try:
+        sizes = client.model_sizes()
+    except LLMError:
+        sizes = {}
+    print(f"GPU memory: {vram:.0f} GB" if vram else "GPU memory: unknown (no NVIDIA GPU found; set SHEP_VRAM_GB to tell SHEP)")
     def mark(name: Optional[str]) -> str:
         if not name:
             return "—"
@@ -154,6 +164,21 @@ def _models_table(cfg: Config, mode_id: Optional[str] = None) -> int:
         if res.missing:
             missing_any = True
             print("  needs: " + "  ".join(f"ollama pull {m}" for m in res.missing))
+        ctx = mode.num_ctx or cfg.num_ctx
+        main_fast = [res.models.get("model"), res.models.get("fast_model")]
+        need = need_gb([m for m in main_fast if m], ctx, sizes)
+        if vram and need is not None:
+            if fits([m for m in main_fast if m], ctx, vram, sizes):
+                print(f"  fits on your GPU (~{need:.1f} GB with {ctx // 1024}K context)")
+            else:
+                main = res.models.get("model")
+                one = need_gb([main], ctx, sizes) if main else None
+                if one is not None and one <= vram * 0.95:
+                    print(f"  ~{need:.1f} GB together, more than your {vram:.0f} GB: SHEP will use "
+                          f"{res.models['model']} for every step so nothing swaps (~{one:.1f} GB)")
+                else:
+                    print(f"  ~{need:.1f} GB: bigger than your {vram:.0f} GB GPU, so part runs on the CPU "
+                          f"(slow). The lite models are a better fit: shep models pull --lite")
     print(f"\n(modes from {modes.source})")
     if missing_any:
         print("Download everything with:  shep models pull        (or: shep models pull --lite)")
@@ -255,8 +280,7 @@ def _cmd_ask(argv: List[str]) -> int:
         print('ponder: give a question, e.g.  ponder "what changed in python 3.13?"', file=sys.stderr)
         return 2
 
-    def show(stage: str, message: str, _data: dict) -> None:
-        print(f"  [{stage}] {message}", file=sys.stderr, flush=True)
+    console = Console(verbose=args.verbose, quiet=args.quiet)
 
     from .files import FileError, describe_inputs, load_inputs
 
@@ -279,22 +303,30 @@ def _cmd_ask(argv: List[str]) -> int:
         print(f"ponder: no mode {args.mode!r}; modes are {', '.join(assistant.modes.ids())}", file=sys.stderr)
         return 2
     try:
-        result = assistant.ask(question, on_event=None if args.quiet else show, files=inputs,
-                               output=bool(args.output), mode=args.mode,
-                               effort=None)
+        result = assistant.ask(question, on_event=console.event, files=inputs,
+                               output=bool(args.output), mode=args.mode, effort=None,
+                               on_token=console.token)
     except LLMError as e:
+        console.clear()
         print(f"ponder: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
+        console.clear()
         return 130
+    console.clear()
     if args.trace and result.trace is not None:
         result.trace.save(args.trace)
         print(f"  trace saved to {args.trace}", file=sys.stderr)
     if result.files and not args.output:
         args.output = "."  # design mode always produces files: save them here
 
-    print()
-    print(result.format())
+    if console.streamed:
+        print()                       # the answer is already on screen
+        if result.sources:
+            print("\n" + result.sources_text())
+    else:
+        print()
+        print(result.format())
     if args.output:
         if result.files:
             try:
@@ -312,6 +344,55 @@ def _cmd_ask(argv: List[str]) -> int:
     if not args.quiet:
         print(f"\n({result.timing()})", file=sys.stderr)
     return 0
+
+
+class Console:
+    """Terminal progress: one status line that updates in place (or every step with -v), then
+    the answer streamed underneath it as it's written."""
+
+    def __init__(self, verbose: bool = False, quiet: bool = False):
+        self.verbose, self.quiet = verbose, quiet
+        self.streamed = False
+        self._status = False
+        self.tty = sys.stderr.isatty()
+
+    def _width(self) -> int:
+        import shutil
+        return max(40, shutil.get_terminal_size((100, 20)).columns - 1)
+
+    def clear(self) -> None:
+        if self._status:
+            sys.stderr.write("\r" + " " * self._width() + "\r")
+            sys.stderr.flush()
+            self._status = False
+
+    def event(self, stage: str, message: str, data: dict) -> None:
+        if self.quiet:
+            return
+        t = data.get("t")
+        line = (f"[{t:5.1f}s] " if isinstance(t, (int, float)) else "") + f"{stage}: {message}"
+        important = stage == "models"
+        if self.streamed:
+            if important or self.verbose:
+                print(f"\n  {line}", file=sys.stderr, flush=True)
+            return
+        if self.verbose or important or not self.tty:
+            self.clear()
+            print(f"  {line}", file=sys.stderr, flush=True)
+            return
+        sys.stderr.write("\r  " + line[: self._width() - 2].ljust(self._width() - 2))
+        sys.stderr.flush()
+        self._status = True
+
+    def token(self, text: str, reset: bool) -> None:
+        if not self.streamed:
+            self.clear()
+            print(file=sys.stdout)
+            self.streamed = True
+        if reset:
+            sys.stdout.write("\n")   # can't un-print: start the cleaned answer on a fresh line
+        sys.stdout.write(text)
+        sys.stdout.flush()
 
 
 # --- ponder serve ---------------------------------------------------------------

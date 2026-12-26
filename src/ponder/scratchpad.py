@@ -58,7 +58,7 @@ class Trace:
         ev = {"t": round(time.time() - self._t0, 2), "stage": stage, "message": message, **data}
         self.events.append(ev)
         if self.on_event and message:
-            self.on_event(stage, message, data)
+            self.on_event(stage, message, {**data, "t": ev["t"]})
 
     def save(self, path: str) -> None:
         with open(path, "w", encoding="utf-8") as f:

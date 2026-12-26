@@ -38,30 +38,31 @@ ALL_THINK = ("draft", "judge", "write", "direct")
 EFFORTS: Tuple[str, ...] = ("low", "medium", "high", "extra")
 
 EFFORT_PRESETS: Dict[str, Dict[str, Any]] = {
-    # One quick pass: a few pages, no drafts or judge, the writer answers straight from the
-    # notes. No thinking anywhere.
+    # One quick pass: a few pages, whose best excerpts go straight to the writer (no extra call
+    # per page), no drafts or judge. No thinking.
     "low": dict(
         max_rounds=1, queries_per_round=2, results_per_query=3, pages_per_round=3,
         chunks_per_page=3, max_notes_in_prompt=20, files_chars=6_000, design_checks=0,
-        drafters=list, use_judge=False, think_stages=(),
+        drafters=list, use_judge=False, think_stages=(), distil_pages=False,
     ),
-    # Two drafters and a judge, up to two rounds. Only the final answer uses thinking.
+    # Two drafters and a judge, up to two rounds. No thinking (it's the slowest part).
     "medium": dict(
         max_rounds=2, queries_per_round=3, results_per_query=4, pages_per_round=4,
         chunks_per_page=3, max_notes_in_prompt=30, files_chars=12_000, design_checks=1,
-        drafters=_two_drafters, use_judge=True, think_stages=("write", "direct"),
+        drafters=_two_drafters, use_judge=True, think_stages=(), distil_pages=True,
     ),
-    # The full pipeline: three drafters, thinking everywhere, up to three rounds.
+    # The full pipeline: three drafters, up to three rounds; the judge and the final answer think.
     "high": dict(
         max_rounds=3, queries_per_round=4, results_per_query=5, pages_per_round=6,
         chunks_per_page=4, max_notes_in_prompt=40, files_chars=16_000, design_checks=2,
-        drafters=_three_drafters, use_judge=True, think_stages=ALL_THINK,
+        drafters=_three_drafters, use_judge=True, think_stages=("judge", "write", "direct"),
+        distil_pages=True,
     ),
     # Wider and deeper: more queries and pages each round, up to five rounds.
     "extra": dict(
         max_rounds=5, queries_per_round=6, results_per_query=6, pages_per_round=10,
         chunks_per_page=6, max_notes_in_prompt=60, files_chars=24_000, design_checks=3,
-        drafters=_three_drafters, use_judge=True, think_stages=ALL_THINK,
+        drafters=_three_drafters, use_judge=True, think_stages=ALL_THINK, distil_pages=True,
     ),
 }
 DEFAULT_EFFORT = "medium"
@@ -89,7 +90,10 @@ class Config:
     drafters: List[DrafterSpec] = field(default_factory=_two_drafters)     # (effort)
     use_judge: bool = True                # (effort) cross-check drafts and loop on gaps
     think: bool = True                    # master switch for the model's built-in thinking
-    think_stages: Tuple[str, ...] = ("write", "direct")                    # (effort)
+    think_stages: Tuple[str, ...] = ()                                     # (effort)
+    share_models: str = "auto"            # "auto": one model for every role if they won't fit in
+                                          # VRAM together (no swapping); "always"; "never"
+    stream: bool = True                   # stream the final answer as it's written
 
     # --- ollama -----------------------------------------------------------
     ollama_url: str = "http://localhost:11434"
@@ -103,6 +107,8 @@ class Config:
     results_per_query: int = 4            # (effort)
     pages_per_round: int = 4              # (effort)
     chunks_per_page: int = 3              # (effort)
+    distil_pages: bool = True             # (effort) a model call per page to pull out facts;
+                                          # off = the best excerpts go straight to the writer
     chunk_chars: int = 1200
     max_notes_in_prompt: int = 30         # (effort)
     files_chars: int = 12_000             # (effort) attached-file text per prompt; more = excerpts

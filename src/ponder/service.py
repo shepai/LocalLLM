@@ -47,6 +47,8 @@ class Assistant:
         self.openscad = openscad
         self._installed: Optional[List[str]] = None
         self._installed_at = 0.0
+        self._sizes: Optional[Dict[str, int]] = None
+        self._warned_spill: set = set()
         self._slots = threading.BoundedSemaphore(max(1, max_concurrent))
         self._lock = threading.Lock()
         self._waiting = 0
@@ -73,12 +75,47 @@ class Assistant:
         mode = self.modes.get(mode_id)
         return mode, resolve(mode, self.installed_models())
 
+    def model_sizes(self) -> Optional[Dict[str, int]]:
+        getter = getattr(self.llm, "model_sizes", None)
+        if getter is None:
+            return None
+        if self._sizes is None or time.time() - getattr(self, "_sizes_at", 0.0) > 60:
+            try:
+                self._sizes = getter()
+                self._sizes_at = time.time()
+            except Exception:
+                pass
+        return self._sizes
+
+    def _share_note(self, c: Config) -> Optional[str]:
+        """If the main and fast models won't fit in VRAM together, use the main model for both
+        so Ollama doesn't swap models on every step. Returns a note saying so, or None."""
+        fast = c.fast_model
+        if c.share_models == "never" or not fast or fast == c.model:
+            return None
+        if "fast_model" in self.config.explicit_models:
+            return None
+        if c.share_models != "always":
+            from .gpu import detect_vram_gb, fits
+            vram = detect_vram_gb()
+            ok = fits([c.model, fast], c.num_ctx, vram, self.model_sizes())
+            if ok is None or ok:
+                return None
+            note = (f"{c.model} and {fast} don't both fit in your {vram or 0:.0f} GB GPU, so "
+                    f"{c.model} does every step (no swapping)")
+        else:
+            note = f"{c.model} does every step"
+        c.fast_model = c.model
+        return note
+
     def config_for(self, mode: Mode, resolved: Resolved, effort: Optional[str]) -> Config:
         """The base config with this mode's models and effort (things you set yourself win)."""
         c = dataclasses.replace(self.config, drafters=list(self.config.drafters))
         for role, name in resolved.models.items():
             if role not in self.config.explicit_models:
                 setattr(c, role, name)
+        if mode.num_ctx and "num_ctx" not in self.config.explicit_models:
+            c.num_ctx = mode.num_ctx
         if "model" not in self.config.explicit_models:
             # the mode's main model also drafts, judges and writes unless you chose those yourself
             for role in ("writer_model", "judge_model"):
@@ -89,6 +126,28 @@ class Assistant:
         if wanted and wanted != c.effort:
             c = c.with_effort(wanted)
         return c
+
+    def check_spill(self, on_event: Optional[EventHandler] = None) -> List[str]:
+        """Warn (once per model) when a loaded model is partly running on the CPU."""
+        getter = getattr(self.llm, "loaded", None)
+        if getter is None:
+            return []
+        try:
+            loaded = getter()
+        except Exception:
+            return []
+        notes = []
+        for m in loaded:
+            size, vram = m.get("size") or 0, m.get("size_vram") or 0
+            if size and vram < size * 0.9 and m["name"] not in self._warned_spill:
+                self._warned_spill.add(m["name"])
+                cpu = round(100 * (1 - vram / size))
+                notes.append(f"{m['name']} is running {cpu}% on the CPU, which is slow. Try the lite "
+                             f"models (shep models pull --lite) or see 'Speed' in the README.")
+        for n in notes:
+            if on_event:
+                on_event("models", n, {})
+        return notes
 
     def describe_modes(self) -> List[Dict[str, Any]]:
         out = []
@@ -109,17 +168,21 @@ class Assistant:
         files: Optional[List[InputFile]] = None,
         output: bool = False,
         mode: Optional[str] = None,
+        on_token: Optional[Any] = None,
     ) -> Result:
         """Run one question, waiting for a free slot first if needed.
         `effort` ("low" ... "extra") overrides the default effort for this question only."""
         chat_mode, resolved = self.resolve_mode(mode)
         config = self.config_for(chat_mode, resolved, effort)  # raises ValueError for an unknown effort
+        share_note = self._share_note(config)
         if resolved.missing and on_event:
             on_event("models", "not downloaded yet: " + ", ".join(resolved.missing)
                      + " — run `shep models pull`", {})
         elif resolved.tier in ("lite", "mixed") and on_event:
             on_event("models", f"using lite models for {chat_mode.name}: "
                      + ", ".join(sorted(set(resolved.models.values()))), {})
+        if share_note and on_event:
+            on_event("models", share_note, {})
         if not self._slots.acquire(blocking=False):
             with self._lock:
                 self._waiting += 1
@@ -135,8 +198,12 @@ class Assistant:
             researcher = Researcher(
                 config, llm=self.llm, search=self.search, fetcher=self.fetcher,
                 persona=self.persona, on_event=on_event, mode=chat_mode,
-                papers=self.papers, openscad=self.openscad,
+                papers=self.papers, openscad=self.openscad, on_token=on_token,
             )
-            return researcher.run(question, history, files, output)
+            result = researcher.run(question, history, files, output)
+            for note in self.check_spill(None):
+                if result.trace is not None:
+                    result.trace.log("models", note)   # also reaches on_event
+            return result
         finally:
             self._slots.release()

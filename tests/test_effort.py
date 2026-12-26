@@ -81,21 +81,23 @@ def test_low_skips_drafts_and_judge():
     assert res.sources and "[N" not in res.answer
 
 
-def test_medium_thinks_only_when_writing():
+def test_medium_does_not_think():
     res, llm = run("medium")
     s = stages(llm)
-    assert s.count(("draft", False)) == 4   # 2 drafters x 2 rounds, no thinking
+    assert s.count(("draft", False)) == 4   # 2 drafters x 2 rounds
     assert s.count(("judge", False)) == 2
-    assert s[-1] == ("write", True)
+    assert s[-1] == ("write", False)        # thinking is the slowest part: off at medium
     assert res.rounds == 2
 
 
 def test_high_and_extra():
     res, llm = run("high")
     s = stages(llm)
-    assert s.count(("draft", True)) == 9 and res.rounds == 3
-    res, _ = run("extra")
+    assert s.count(("draft", False)) == 9 and res.rounds == 3   # drafts don't think at high
+    assert ("judge", True) in s and s[-1] == ("write", True)
+    res, llm = run("extra")
     assert res.rounds == 5
+    assert ("draft", True) in stages(llm)                         # extra thinks everywhere
 
 
 def test_no_think_switch_beats_effort():

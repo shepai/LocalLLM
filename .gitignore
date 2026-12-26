@@ -1,0 +1,3 @@
+/src/ponder/__pycache__
+/src/ponder_llm.egg-info
+*.pyc

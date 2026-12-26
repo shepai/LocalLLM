@@ -91,6 +91,9 @@
   details.steps { margin-top: 8px; font-size: 13px; color: var(--muted); }
   details.steps summary { cursor: pointer; }
   details.steps ol { margin: 6px 0 0; padding-left: 30px; max-height: 240px; overflow-y: auto; }
+  details.steps .tm { font-variant-numeric: tabular-nums; color: var(--muted); display: inline-block; min-width: 4.2em; }
+  .livestatus { color: var(--muted); font-size: 13px; font-style: italic; margin-top: 6px; }
+  .warnline { color: var(--err); font-size: 13px; margin-top: 6px; }
   .status { color: var(--muted); font-size: 14px; font-style: italic; }
   .error { color: var(--err); }
   .muted { color: var(--muted); font-weight: 400; }
@@ -822,7 +825,7 @@
       if (!resp.ok) { const err = await resp.json().catch(() => ({})); throw new Error(err.error || `Server error ${resp.status}`); }
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
-      let buf = "", done = false, finished = false;
+      let buf = "", done = false, finished = false, live = null;
       while (!done) {
         const chunk = await reader.read();
         done = chunk.done;
@@ -838,12 +841,32 @@
           } else if (ev.type === "queued") {
             bubble.innerHTML = `<div class="status">Waiting for ${ev.position} other question${ev.position > 1 ? "s" : ""} to finish…</div>`;
           } else if (ev.type === "progress") {
-            bubble.innerHTML = `<div class="status">${esc(ev.message)}</div>`;
+            if (live) live.status.textContent = ev.message;
+            else bubble.innerHTML = `<div class="status">${esc(ev.message)}</div>`;
             const li = document.createElement("li");
-            li.textContent = `${ev.stage}: ${ev.message}`;
+            const tm = typeof ev.t === "number" ? `<span class="tm">${ev.t.toFixed(1)}s</span> ` : "";
+            li.innerHTML = `${tm}${esc(ev.stage)}: ${esc(ev.message)}`;
             stepList.appendChild(li);
+            if (ev.stage === "models") {
+              const w = document.createElement("div"); w.className = "warnline"; w.textContent = ev.message; b.appendChild(w);
+            }
+          } else if (ev.type === "token") {
+            if (!live) {
+              live = { text: "", status: document.createElement("div"), queued: false };
+              live.status.className = "livestatus";
+              bubble.innerHTML = "";
+              b.insertBefore(live.status, bubble.nextSibling);
+            }
+            live.text = ev.reset ? ev.text : live.text + ev.text;
+            if (!live.queued) {
+              const L = live;
+              L.queued = true;
+              requestAnimationFrame(() => { L.queued = false; if (live !== L) return; bubble.innerHTML = markdown(L.text, b.id); scrollDown(); });
+            }
+            continue;
           } else if (ev.type === "result") {
             finished = true;
+            if (live) { live.status.remove(); live = null; }
             bubble.innerHTML = markdown(ev.answer, b.id);
             renderSources(b, ev.sources);
             renderOutFiles(b, ev.files, ev.files_id, ev.file_problems);

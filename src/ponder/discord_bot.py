@@ -197,12 +197,22 @@ def run_bot(
 
         def set_status(text: str) -> None:
             def apply() -> None:
-                latest["text"] = text[:300]
+                latest["text"] = text[: DISCORD_LIMIT - 5]
                 latest["dirty"] = True
             loop.call_soon_threadsafe(apply)
 
         def on_event(stage: str, msg: str, _data: dict) -> None:
-            set_status(f"Thinking… *{stage}: {msg}*")
+            if not streamed["text"]:
+                set_status(f"Thinking… *{stage}: {msg}*"[:300])
+
+        streamed = {"text": ""}
+
+        def on_token(text: str, reset: bool) -> None:
+            streamed["text"] = text if reset else streamed["text"] + text
+            partial = streamed["text"]
+            if len(partial) > DISCORD_LIMIT - 20:
+                partial = partial[: DISCORD_LIMIT - 20] + " …"
+            set_status(partial + " ▍")
 
         def on_queue(position: int) -> None:
             set_status(f"Queued behind {position} other question{'s' if position > 1 else ''}…")
@@ -223,7 +233,7 @@ def run_bot(
         try:
             async with message.channel.typing():
                 result = await asyncio.to_thread(assistant.ask, question, history, on_event, on_queue,
-                                                 effort, inputs, want_files, mode)
+                                                 effort, inputs, want_files, mode, on_token)
         except Exception as e:
             updater.cancel()
             await status.edit(content=f"Sorry, something went wrong: {e}"[:DISCORD_LIMIT])

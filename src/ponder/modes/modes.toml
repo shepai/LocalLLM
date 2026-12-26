@@ -12,6 +12,9 @@
 #   shep models pull         download the full set      (add --mode cad for just one mode)
 #   shep models pull --lite  download the lite set
 #
+# num_ctx: how much text the models can see at once. Bigger needs more VRAM (and the same model
+# reloads if two modes use different sizes), so Chat uses a smaller one.
+#
 # Roles:  model         main model (drafts and writes answers; writes code in code/cad modes)
 #         fast_model    many small calls: routing, planning, reading pages
 #         vision_model  looks at renders of 3D designs (cad mode)
@@ -25,6 +28,7 @@ name = "Chat"
 description = "Everyday questions and conversation; researches when it needs to"
 effort = "low"
 tools = ["web"]
+num_ctx = 8192
 prompt = ""
 
 [modes.chat.full]

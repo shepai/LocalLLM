@@ -31,7 +31,7 @@ from .service import Assistant
 from .store import ChatStore
 from .theme import mix, palette
 
-Event = Tuple[str, Any]   # ("progress", (stage, msg)) | ("result", (Result, folder, chat_id)) | ("error", str) | ("status", str)
+Event = Tuple[str, Any]   # ("progress", (stage, msg, t)) | ("token", (text, reset)) | ("result", (Result, folder, chat_id)) | ("error", str) | ("status", str)
 
 
 def default_output_root() -> Path:
@@ -208,7 +208,7 @@ class GuiController:
         try:
             inputs: List[InputFile] = []
             if paths:
-                self.events.put(("progress", ("files", f"reading {len(paths)} attachment(s)…")))
+                self.events.put(("progress", ("files", f"reading {len(paths)} attachment(s)…", None)))
                 inputs = load_inputs(paths)
                 if not inputs:
                     raise FileError("none of the attached files contain readable text")
@@ -216,8 +216,9 @@ class GuiController:
             history: List[Message] = ChatStore.model_history(chat)
             result = self.assistant.ask(
                 question, history,
-                on_event=lambda stage, msg, _d: self.events.put(("progress", (stage, msg))),
+                on_event=lambda stage, msg, d: self.events.put(("progress", (stage, msg, d.get("t")))),
                 effort=effort, files=inputs, output=write_files, mode=mode_id,
+                on_token=lambda text, reset: self.events.put(("token", (text, reset))),
             )
             folder = None
             files_id = None
@@ -417,6 +418,7 @@ class GuiApp:
 
         self.apply_theme(controller.settings)
         self._images: List[Any] = []   # keep PhotoImages alive
+        self._live = False             # an answer is streaming into the chat
         self.change_mode(controller.mode_id, save=False)
         self._welcome()
         self.refresh_chats()
@@ -789,13 +791,42 @@ class GuiApp:
         self.now.configure(text="")
         self.entry.focus_set()
 
+    def _live_token(self, text: str, reset: bool) -> None:
+        """Show the answer as it's written; the formatted version replaces it when it's done."""
+        self.chat.configure(state="normal")
+        if not self._live:
+            self._live = True
+            self.chat.mark_set("livehead", "end-1c")
+            self.chat.mark_gravity("livehead", "left")
+            self.chat.insert("end", f"{self.name}\n", ("bot",))
+            self.chat.mark_set("livebody", "end-1c")
+            self.chat.mark_gravity("livebody", "left")
+        if reset:
+            self.chat.delete("livebody", "end-1c")
+        self.chat.insert("end", text)
+        self.chat.configure(state="disabled")
+        self.chat.see("end")
+
+    def _drop_live(self) -> None:
+        if self._live:
+            self.chat.configure(state="normal")
+            self.chat.delete("livehead", "end-1c")
+            self.chat.configure(state="disabled")
+            self._live = False
+
     def _poll(self) -> None:
         for kind, data in self.c.poll():
             if kind == "progress":
-                stage, msg = data
+                stage, msg, t = data
+                stamp = f"{t:5.1f}s  " if isinstance(t, (int, float)) else ""
                 self.now.configure(text=f"{stage}: {msg}"[:160])
-                self._step(f"{stage}: {msg}")
+                self._step(f"{stamp}{stage}: {msg}")
+                if stage == "models":
+                    self._say("error", f"{msg}\n")
+            elif kind == "token":
+                self._live_token(*data)
             elif kind == "result":
+                self._drop_live()
                 result, folder, _chat_id = data
                 self._show_answer(result.answer, [s.__dict__ for s in result.sources],
                                   [{"path": f.path, "size": f.size, "kind": f.kind} for f in result.files],
@@ -805,6 +836,7 @@ class GuiApp:
                 self._done()
                 self.refresh_chats()
             elif kind == "error":
+                self._drop_live()
                 self._say("error", f"Something went wrong: {data}\n")
                 self._done()
             elif kind == "status":

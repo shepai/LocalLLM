@@ -25,6 +25,7 @@ from .persona import Persona
 from .modes import Mode
 from .scratchpad import EventHandler, Note, Scratchpad, Trace, render_notes
 from .search import SearchBackend, SearchResult, make_search
+from .stream import LiveAnswer, TokenHandler, strip_reasoning
 from .text import bm25_scores, chunk_text, cosine, parse_json, top_k
 
 
@@ -82,7 +83,12 @@ class Result:
         """Answer followed by a numbered source list."""
         if not self.sources:
             return self.answer
-        lines = [self.answer, "", "Sources:"]
+        return self.answer + "\n\n" + self.sources_text()
+
+    def sources_text(self) -> str:
+        if not self.sources:
+            return ""
+        lines = ["Sources:"]
         for s in self.sources:
             if s.kind == "file":
                 lines.append(f"[{s.number}] {s.title} (attached file)")
@@ -153,8 +159,8 @@ def renumber_citations(text: str, notes: List[Note],
 
 
 def _strip_think_tags(text: str) -> str:
-    # Some models inline their reasoning in <think> tags instead of a separate field.
-    return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    # Some models put their reasoning in the reply itself; see stream.strip_reasoning.
+    return strip_reasoning(text)
 
 
 Message = Dict[str, str]
@@ -195,6 +201,7 @@ class Researcher:
         mode: Optional[Mode] = None,
         papers: Optional[SearchBackend] = None,
         openscad: Any = None,
+        on_token: Optional[TokenHandler] = None,
     ):
         self.config = config or Config()
         c = self.config
@@ -202,6 +209,7 @@ class Researcher:
         self.mode = mode                  # chat mode (prompt, tools); None = plain assistant
         self._papers = papers             # paper search for research mode (created lazily)
         self._openscad = openscad         # OpenSCAD runner for 3D design mode (created lazily)
+        self.on_token = on_token          # on_token(text, reset): the final answer as it's written
         self.llm = llm or OllamaClient(
             c.ollama_url, timeout=c.request_timeout, num_ctx=c.num_ctx, keep_alive=c.keep_alive
         )
@@ -243,14 +251,31 @@ class Researcher:
     def _today(self) -> str:
         return _dt.date.today().isoformat()
 
+    def _llm_options(self) -> Dict[str, Any]:
+        return {"num_ctx": self.config.num_ctx} if getattr(self.llm, "supports_options", False) else {}
+
     def _ask(self, stage: str, model: str, system: str, user: str, *, temperature: float = 0.6,
-             think: Optional[bool] = None, history: Optional[List[Message]] = None) -> str:
-        resp = self.llm.chat(
-            model,
-            [{"role": "system", "content": system}, *(history or []), {"role": "user", "content": user}],
-            temperature=temperature,
-            think=think,
-        )
+             think: Optional[bool] = None, history: Optional[List[Message]] = None,
+             stream: bool = False) -> str:
+        messages = [{"role": "system", "content": system}, *(history or []), {"role": "user", "content": user}]
+        live = None
+        extra = self._llm_options()
+        if stream and self.on_token and self.config.stream and getattr(self.llm, "supports_streaming", False):
+            emit = self.on_token
+            live = LiveAnswer(emit, lambda text: renumber_citations(text, self.pad.notes, self.files)[0])
+            said_thinking = [False]
+
+            def on_token(text: str, kind: str) -> None:
+                if kind == "thinking":
+                    if not said_thinking[0]:
+                        said_thinking[0] = True
+                        self.trace.log(stage, "thinking before it answers…")
+                    return
+                live.feed(text)
+            extra["on_token"] = on_token
+        resp = self.llm.chat(model, messages, temperature=temperature, think=think, **extra)
+        if live is not None:
+            live.finish()
         text = _strip_think_tags(resp.content)
         self.trace.log(stage, "", kind="llm", model=model, system=system, user=user,
                        thinking=resp.thinking, output=text)
@@ -264,7 +289,8 @@ class Researcher:
             first["images"] = [base64.b64encode(b).decode() for b in images]
         messages: List[Dict[str, Any]] = [{"role": "system", "content": system}, first]
         for attempt in range(2):
-            resp = self.llm.chat(model, messages, temperature=temperature, schema=schema, think=think)
+            resp = self.llm.chat(model, messages, temperature=temperature, schema=schema, think=think,
+                                 **self._llm_options())
             text = _strip_think_tags(resp.content)
             data = parse_json(text)
             self.trace.log(stage, "", kind="llm", model=model, system=system, user=user,
@@ -394,6 +420,15 @@ class Researcher:
         facts = [str(f).strip() for f in data.get("facts", []) or [] if str(f).strip()]
         return [self.pad.add_note(f, page.url, title, hit.subquestion, round_, hit.result.meta) for f in facts]
 
+    def excerpt_notes(self, question: str, hit: _Hit, page: Page, round_: int) -> List[Note]:
+        """Low effort: the page's most relevant excerpts become notes directly (no model call)."""
+        c = self.config
+        best = self._rank_chunks(f"{hit.subquestion} {question}", chunk_text(page.text, c.chunk_chars),
+                                 max(1, c.chunks_per_page - 1))
+        title = page.title or hit.result.title
+        return [self.pad.add_note(" ".join(ch.split())[:700], page.url, title, hit.subquestion, round_,
+                                  hit.result.meta) for ch in best if ch.strip()]
+
     def gather(self, question: str, pairs: List[Tuple[str, str]], round_: int) -> List[Note]:
         hits = self.run_searches(pairs)
         if not hits:
@@ -408,7 +443,8 @@ class Researcher:
             if not page.ok:
                 self.trace.log("fetch", f"skip {hit.result.url} ({page.error or 'empty'})")
                 continue
-            notes = self.distil(question, hit, page, round_)
+            notes = self.distil(question, hit, page, round_) if self.config.distil_pages \
+                else self.excerpt_notes(question, hit, page, round_)
             self.trace.log("distil", f"{len(notes)} note{'' if len(notes) == 1 else 's'} from {page.url}")
             new_notes += notes
         return new_notes
@@ -539,7 +575,7 @@ class Researcher:
             user += f"\n\nReview:\n{json.dumps(review, indent=2)}"
         return self._ask(
             "write", c.model_for("writer"), self._writer_system(P.WRITE_SYSTEM),
-            self._with_files(question, user), temperature=0.3, think=c.thinks("write"),
+            self._with_files(question, user), temperature=0.3, think=c.thinks("write"), stream=True,
         )
 
     def answer_directly(self, message: str, history: Optional[List[Message]] = None,
@@ -548,7 +584,7 @@ class Researcher:
         system = self._writer_system(P.DIRECT_SYSTEM, knowledge=self.persona.knowledge_block())
         return self._ask("direct", c.model_for("writer"), system,
                          self._with_files(question or message, message),
-                         temperature=0.5, think=c.thinks("direct"), history=history)
+                         temperature=0.5, think=c.thinks("direct"), history=history, stream=True)
 
     # ----- main entry ------------------------------------------------------------
     def run(self, question: str, history: Optional[List[Message]] = None,
@@ -792,7 +828,7 @@ class Researcher:
             answer = self._ask("write", c.model_for("writer"),
                                P.CAD_ANSWER_SYSTEM.format(voice=self.persona.voice() + self._mode_prompt(),
                                                           today=self._today()),
-                               user, temperature=0.3, think=c.thinks("write"))
+                               user, temperature=0.3, think=c.thinks("write"), stream=True)
             from .cad import extract_scad
             if extract_scad(answer) and "```" in answer:  # keep the chat tidy: code lives in the file
                 import re as _re
