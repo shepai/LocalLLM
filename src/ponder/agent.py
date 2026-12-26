@@ -309,11 +309,15 @@ class Researcher:
         if not _strip_think_tags(resp.content).strip() and (resp.thinking or max_tokens):
             # it spent the whole budget thinking (some models ignore think=False): once more with room
             self.trace.log(stage, f"{model} gave an empty reply: asking again with more room")
-            extra.pop("max_tokens", None)
+            if "max_tokens" in extra:
+                extra["max_tokens"] = max(2500, 2 * int(extra["max_tokens"]))
             resp = self.llm.chat(model, messages, temperature=temperature, think=think, **extra)
         if live is not None:
             live.finish()
         text = _strip_think_tags(resp.content)
+        if not text.strip() and resp.thinking.strip():
+            self.trace.log(stage, f"{model} only thought out loud: using the end of its thinking")
+            text = resp.thinking.strip()[-1500:]
         self.trace.log(stage, "", kind="llm", model=model, system=system, user=user,
                        thinking=resp.thinking, output=text)
         return text
@@ -333,8 +337,8 @@ class Researcher:
             text = _strip_think_tags(resp.content)
             if not text.strip() and "max_tokens" in opts:
                 self.trace.log(stage, f"{model} gave an empty reply: asking again with more room")
-                opts.pop("max_tokens")
-                max_tokens = None
+                opts["max_tokens"] = max(2500, 2 * int(opts["max_tokens"]))
+                max_tokens = opts["max_tokens"]
                 resp = self.llm.chat(model, messages, temperature=temperature, schema=schema, think=think, **opts)
                 text = _strip_think_tags(resp.content)
             data = parse_json(text)
@@ -1251,6 +1255,13 @@ class Researcher:
                               f"Images, in order: {', '.join(views)} views.\nMeasured size: {render.measurements()}.",
                               P.CAD_DESCRIBE_SCHEMA, temperature=0.1, think=False,
                               images=[render.images[v] for v in views], max_tokens=400)
+        if not seen.get("description") and not seen.get("shape"):
+            # no usable JSON: a plain description is still worth having
+            text = self._ask("look", str(c.vision_model), P.CAD_DESCRIBE_SYSTEM + "\nAnswer in a short paragraph.",
+                             f"Images, in order: {', '.join(views)} views.\nMeasured size: {render.measurements()}.",
+                             temperature=0.1, think=False, images=[render.images[v] for v in views],
+                             max_tokens=500).strip()
+            seen = {"shape": "", "description": text} if text else {}
         self.trace.log("look", f"sees: {seen.get('shape', '?')}. {seen.get('description', '')}"[:300])
         return seen
 
@@ -1262,8 +1273,9 @@ class Researcher:
             looked = ("What a reviewer saw in the renders, WITHOUT knowing what was asked for:\n"
                       + json.dumps(seen, indent=1))
         else:
-            self.trace.log("check", "no vision model: checking the code and measurements only")
-            looked = "(No images available: judge from the code and measurements.)"
+            self.trace.log("check", ("the vision model couldn't describe the renders" if c.vision_model else
+                                     "no vision model") + ": checking the code and measurements only")
+            looked = "(No description of the renders: judge from the code and measurements.)"
         expected = ("\n\nWhat the reference pictures show it should be:\n" + self._breakdown_text()
                     if self._breakdown else "")
         user = (f"Request: {question}{expected}\n\n{looked}\n\nMeasurements: {render.measurements()}\n\n"

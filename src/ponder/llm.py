@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -48,6 +49,10 @@ class OllamaClient:
         self.num_ctx = num_ctx
         self.keep_alive = keep_alive
         self._no_think: Set[str] = set()  # models that rejected the think flag
+        # swap(previous, next) -> True when the two models don't fit on the GPU together: SHEP then
+        # unloads the previous one first, so the next isn't squeezed half onto the CPU
+        self.swap: Optional[Any] = None
+        self._last: Optional[str] = None
 
     supports_streaming = True   # chat(..., on_token=...) streams the reply
     supports_options = True     # chat(..., num_ctx=...) sets the context per call
@@ -104,18 +109,52 @@ class OllamaClient:
         if think is not None and model not in self._no_think:
             payload["think"] = think
         send = self._stream_chat if on_token is not None else (lambda p, _cb: self._request("POST", "/api/chat", p))
+        if self.swap and self._last and self._last != model:
+            try:
+                if self.swap(self._last, model):
+                    self.unload(self._last)
+            except Exception:
+                pass
+        self._last = model
         try:
-            data = send(payload, on_token)
+            data = self._send_once_more_if_crashed(send, payload, on_token)
         except LLMError as e:
             # Non-thinking models reject the flag: remember that and retry without it.
             if "think" in payload and "think" in str(e).lower():
                 self._no_think.add(model)
                 payload.pop("think")
-                data = send(payload, on_token)
+                data = self._send_once_more_if_crashed(send, payload, on_token)
             else:
                 raise
         msg = data.get("message", {})
         return ChatResponse(content=msg.get("content", ""), thinking=msg.get("thinking", "") or "")
+
+    def _send_once_more_if_crashed(self, send: Any, payload: Dict[str, Any], on_token: Any) -> Dict[str, Any]:
+        """Ollama's model process sometimes crashes while loading (on Windows often a CUDA error when
+        GPU memory is tight). Unload everything, wait a moment and try once more."""
+        try:
+            return send(payload, on_token)
+        except LLMError as e:
+            if "process has terminated" not in str(e) and "CUDA error" not in str(e):
+                raise
+            for m in self.loaded():
+                self.unload(str(m.get("name") or m.get("model") or ""))
+            time.sleep(3)
+            try:
+                return send(payload, on_token)
+            except LLMError as e2:
+                raise LLMError(f"{e2}\n\nOllama's model process crashed twice loading {payload.get('model')}. "
+                               "Restart Ollama (quit it from the system tray and open it again); if it keeps "
+                               "happening, update the NVIDIA driver and Ollama, or set OLLAMA_MAX_LOADED_MODELS=1.") from e
+
+    def unload(self, model: str) -> None:
+        """Free a model's GPU memory now (keep_alive 0)."""
+        if not model:
+            return
+        try:
+            self._request("POST", "/api/generate", {"model": model, "keep_alive": 0})
+        except LLMError:
+            pass
 
     def _stream_chat(self, payload: Dict[str, Any], on_token: Any) -> Dict[str, Any]:
         req = urllib.request.Request(self.base_url + "/api/chat", data=json.dumps(payload).encode(),

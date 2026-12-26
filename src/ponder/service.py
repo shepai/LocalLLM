@@ -91,6 +91,22 @@ class Assistant:
                 pass
         return self._sizes
 
+    def _set_swapping(self, c: Config) -> None:
+        """Tell the Ollama client to unload a model before loading one it doesn't fit beside."""
+        if not hasattr(self.llm, "swap"):
+            return
+        try:
+            from .gpu import detect_vram_gb, fits
+            vram = detect_vram_gb()
+            sizes = self.model_sizes()
+        except Exception:
+            return
+        if not vram:
+            self.llm.swap = None
+            return
+        ctx = c.num_ctx
+        self.llm.swap = lambda a, b: not fits([a, b], ctx, vram, sizes)
+
     def _share_note(self, c: Config) -> Optional[str]:
         """If the main and fast models won't fit in VRAM together, use the main model for both
         so Ollama doesn't swap models on every step. Returns a note saying so, or None."""
@@ -184,6 +200,7 @@ class Assistant:
         chat_mode, resolved = self.resolve_mode(mode)
         config = self.config_for(chat_mode, resolved, effort)  # raises ValueError for an unknown effort
         share_note = self._share_note(config)
+        self._set_swapping(config)
         if resolved.missing and on_event:
             on_event("models", "not downloaded yet: " + ", ".join(resolved.missing)
                      + " — run `shep models pull`", {})

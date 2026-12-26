@@ -198,3 +198,33 @@ def test_console_status_then_stream(capsys):
     out = capsys.readouterr()
     assert out.out == "\nHello world"
     assert "[  1.2s] plan: 3 queries" in out.err and "40% on the CPU" in out.err and "judge" not in out.err
+
+
+def test_ollama_crash_is_retried_and_models_swap(monkeypatch):
+    from ponder.llm import LLMError, OllamaClient
+    c = OllamaClient("http://x")
+    calls, unloaded = [], []
+    state = {"crash": 1}
+
+    def request(method, path, payload=None):
+        if path == "/api/generate":
+            unloaded.append(payload["model"])
+            return {}
+        if path == "/api/ps":
+            return {"models": [{"name": "big:14b"}]}
+        calls.append(payload["model"])
+        if state["crash"]:
+            state["crash"] -= 1
+            raise LLMError('Ollama HTTP 500 on /api/chat: {"error":"llama-server process has terminated: exit status 0xc0000409"}')
+        return {"message": {"content": "ok"}}
+    monkeypatch.setattr(c, "_request", request)
+    monkeypatch.setattr("ponder.llm.time.sleep", lambda s: None)
+    assert c.chat("big:14b", [{"role": "user", "content": "hi"}]).content == "ok"
+    assert calls == ["big:14b", "big:14b"] and unloaded == ["big:14b"]
+    c.swap = lambda a, b: True                 # the two models don't fit together
+    c.chat("vision:8b", [{"role": "user", "content": "hi"}])
+    assert unloaded[-1] == "big:14b"
+    state["crash"] = 2
+    import pytest
+    with pytest.raises(LLMError, match="crashed twice"):
+        c.chat("vision:8b", [{"role": "user", "content": "hi"}])
