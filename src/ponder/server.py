@@ -179,6 +179,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "version": __version__,
                 "logo": bool(a.persona.logo_path),
                 "modes": a.describe_modes(), "default_mode": a.modes.default,
+                "traits": a.persona.describe_traits(),
             })
         if not path.startswith("/api/"):
             return self._send_json(404, {"error": "not found"})
@@ -345,6 +346,7 @@ class _Handler(BaseHTTPRequestHandler):
                 files=inputs,
                 output=output,
                 mode=mode,
+                personality=store.settings().get("personality"),
             )
             payload = result.to_dict()
             if result.files:

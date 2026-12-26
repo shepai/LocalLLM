@@ -169,9 +169,13 @@ class Assistant:
         output: bool = False,
         mode: Optional[str] = None,
         on_token: Optional[Any] = None,
+        personality: Optional[Dict[str, Any]] = None,
+        use_name: bool = True,
     ) -> Result:
         """Run one question, waiting for a free slot first if needed.
-        `effort` ("low" ... "extra") overrides the default effort for this question only."""
+        `effort` ("low" ... "extra") overrides the default effort for this question only.
+        `personality` is the settings screen's {"traits", "user_name", "extra"} (use_name=False ignores the name)."""
+        persona = self.persona.customised(personality, use_name=use_name)
         chat_mode, resolved = self.resolve_mode(mode)
         config = self.config_for(chat_mode, resolved, effort)  # raises ValueError for an unknown effort
         share_note = self._share_note(config)
@@ -197,7 +201,7 @@ class Assistant:
         try:
             researcher = Researcher(
                 config, llm=self.llm, search=self.search, fetcher=self.fetcher,
-                persona=self.persona, on_event=on_event, mode=chat_mode,
+                persona=persona, on_event=on_event, mode=chat_mode,
                 papers=self.papers, openscad=self.openscad, on_token=on_token,
             )
             result = researcher.run(question, history, files, output)

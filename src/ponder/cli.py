@@ -303,9 +303,10 @@ def _cmd_ask(argv: List[str]) -> int:
         print(f"ponder: no mode {args.mode!r}; modes are {', '.join(assistant.modes.ids())}", file=sys.stderr)
         return 2
     try:
+        from .store import ChatStore
         result = assistant.ask(question, on_event=console.event, files=inputs,
                                output=bool(args.output), mode=args.mode, effort=None,
-                               on_token=console.token)
+                               on_token=console.token, personality=ChatStore().settings().get("personality"))
     except LLMError as e:
         console.clear()
         print(f"ponder: {e}", file=sys.stderr)

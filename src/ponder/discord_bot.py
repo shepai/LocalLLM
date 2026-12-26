@@ -34,6 +34,15 @@ MAX_ATTACHMENT = 8_000_000     # stay under Discord's 10 MB upload limit
 MAX_SEPARATE_FILES = 5
 
 
+
+def _personality():
+    """The personality set in the web page or desktop app's settings (shared through ~/.shep)."""
+    from .store import ChatStore
+    try:
+        return ChatStore().settings().get("personality")
+    except Exception:
+        return None
+
 def strip_mentions(content: str, bot_id: int) -> str:
     """Remove the bot's own mention(s) from a message."""
     return re.sub(rf"<@!?{bot_id}>", "", content).strip()
@@ -232,8 +241,10 @@ def run_bot(
         history = list(histories.get(key, []))
         try:
             async with message.channel.typing():
+                personality = _personality()
                 result = await asyncio.to_thread(assistant.ask, question, history, on_event, on_queue,
-                                                 effort, inputs, want_files, mode, on_token)
+                                                 effort, inputs, want_files, mode, on_token,
+                                                 personality, False)   # other people: no "call me" name
         except Exception as e:
             updater.cancel()
             await status.edit(content=f"Sorry, something went wrong: {e}"[:DISCORD_LIMIT])

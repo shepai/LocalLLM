@@ -356,7 +356,14 @@ print(r.run("Which is cheaper to build?", history).format())
 
 ## Personality
 
-SHEP's identity and style live in a small folder:
+The quickest way: **Settings → Personality** in the web page (or on shepai.github.io) and the desktop
+app. There's a slider for each trait below, each showing what its value tells SHEP, plus
+**What should SHEP call you?** and a box for any other style instructions. **Reset to SHEP's
+defaults** goes back to `persona.toml`. These settings are saved in `~/.shep/settings.json` and used
+everywhere: the web page, the desktop app, the terminal and Discord. Discord uses the sliders but
+not your name, because other people talk to it there.
+
+Underneath, SHEP's identity and default style live in a small folder:
 
 ```
 persona.toml       name, creator, personality traits, spelling, extra instructions

@@ -216,6 +216,7 @@ class GuiController:
                 on_event=lambda stage, msg, d: self.events.put(("progress", (stage, msg, d.get("t")))),
                 effort=effort, files=inputs, output=write_files, mode=mode_id,
                 on_token=lambda text, reset: self.events.put(("token", (text, reset))),
+                personality=self.store.settings().get("personality"),   # the web page may have changed it
             )
             folder = None
             files_id = None
@@ -466,6 +467,10 @@ class GuiApp:
         s.configure("Panel.TFrame", background=p["panel"])
         s.configure("Panel.TLabel", background=p["panel"], foreground=p["text"])
         s.configure("PanelMuted.TLabel", background=p["panel"], foreground=p["muted"])
+        s.configure("TNotebook", background=p["panel"], borderwidth=0)
+        s.configure("TNotebook.Tab", background=p["panel"], foreground=p["muted"], padding=(12, 5), borderwidth=0)
+        s.map("TNotebook.Tab", background=[("selected", p["bg"])], foreground=[("selected", p["text"])])
+        s.configure("Horizontal.TScale", background=p["panel"], troughcolor=p["line"])
         self.root.configure(bg=p["bg"])
         self.root.option_add("*TCombobox*Listbox.background", p["panel"])
         self.root.option_add("*TCombobox*Listbox.foreground", p["text"])
@@ -861,8 +866,16 @@ class SettingsDialog:
         win.transient(app.root)
         win.resizable(False, False)
         win.configure(bg=app.palette["panel"])
-        body = ttk.Frame(win, padding=18, style="Panel.TFrame")
-        body.pack(fill="both", expand=True)
+        outer = ttk.Frame(win, padding=14, style="Panel.TFrame")
+        outer.pack(fill="both", expand=True)
+        tabs = ttk.Notebook(outer)
+        tabs.pack(fill="both", expand=True)
+        body = ttk.Frame(tabs, padding=14, style="Panel.TFrame")
+        persona_tab = ttk.Frame(tabs, padding=14, style="Panel.TFrame")
+        models_tab = ttk.Frame(tabs, padding=14, style="Panel.TFrame")
+        tabs.add(body, text="Look")
+        tabs.add(persona_tab, text="Personality")
+        tabs.add(models_tab, text="Models")
 
         ttk.Label(body, text="Theme", style="Panel.TLabel", font=(app.family, app.size + 1, "bold")).pack(anchor="w")
         self.theme = tk.StringVar(value=s.get("theme", "system"))
@@ -888,24 +901,96 @@ class SettingsDialog:
         ttk.Label(self.colours, text="Text switches between black and white to stay readable.",
                   style="PanelMuted.TLabel").grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
-        ttk.Separator(body).pack(fill="x", pady=12)
-        ttk.Label(body, text="Models for each mode", style="Panel.TLabel",
+        ttk.Label(models_tab, text="Models for each mode", style="Panel.TLabel",
                   font=(app.family, app.size + 1, "bold")).pack(anchor="w")
         for m in app.c.modes():
             state = ("missing: " + ", ".join(m["missing"])) if m["tier"] == "missing" else \
                 f"{m['tier']}: " + ", ".join(sorted(set(m["models"].values())))
-            ttk.Label(body, text=f"{m['name']} — {state}", style="PanelMuted.TLabel",
+            ttk.Label(models_tab, text=f"{m['name']} — {state}", style="PanelMuted.TLabel",
                       wraplength=420).pack(anchor="w", pady=1)
-        ttk.Label(body, text="Download with  shep models pull  (or --lite for smaller models).",
+        ttk.Label(models_tab, text="Download with  shep models pull  (or --lite for smaller models).",
                   style="PanelMuted.TLabel").pack(anchor="w", pady=(4, 0))
 
-        foot = ttk.Frame(body, style="Panel.TFrame")
-        foot.pack(fill="x", pady=(16, 0))
+        self._build_personality(persona_tab, s.get("personality") or {})
+
+        foot = ttk.Frame(outer, style="Panel.TFrame")
+        foot.pack(fill="x", pady=(12, 0))
         ttk.Button(foot, text="Save", style="Accent.TButton", command=self.save).pack(side="right")
         ttk.Button(foot, text="Cancel", command=self.cancel).pack(side="right", padx=8)
         win.protocol("WM_DELETE_WINDOW", self.cancel)
         self.preview()
         win.grab_set()
+
+    # -- personality tab ------------------------------------------------------------
+    def _build_personality(self, tab: Any, saved: Dict[str, Any]) -> None:
+        tk, ttk, app = self.app.tk, self.app.ttk, self.app
+        name = app.c.assistant.persona.name
+        ttk.Label(tab, text=f"What should {name} call you?", style="Panel.TLabel").pack(anchor="w")
+        self.user_name = tk.StringVar(value=saved.get("user_name", ""))
+        ttk.Entry(tab, textvariable=self.user_name, width=32).pack(anchor="w", pady=(2, 0))
+        ttk.Label(tab, text="Leave it empty to skip names.", style="PanelMuted.TLabel").pack(anchor="w", pady=(0, 8))
+
+        self.traits = app.c.assistant.persona.describe_traits()
+        grid = ttk.Frame(tab, style="Panel.TFrame")
+        grid.pack(fill="x")
+        self.trait_vars: Dict[str, Any] = {}
+        self.trait_say: Dict[str, Any] = {}
+        self.trait_val: Dict[str, Any] = {}
+        self.trait_scales: Dict[str, Any] = {}
+        values = saved.get("traits") or {}
+        for i, tr in enumerate(self.traits):
+            var = tk.IntVar(value=int(values.get(tr["id"], tr["default"])))
+            self.trait_vars[tr["id"]] = var
+            r = i * 2
+            ttk.Label(grid, text=tr["label"], style="Panel.TLabel", width=11).grid(row=r, column=0, sticky="w")
+            ttk.Label(grid, text=tr["low"], style="PanelMuted.TLabel").grid(row=r, column=1, sticky="e", padx=(0, 4))
+            self.trait_val[tr["id"]] = ttk.Label(grid, style="Panel.TLabel", width=3)
+            self.trait_say[tr["id"]] = ttk.Label(grid, style="PanelMuted.TLabel", wraplength=470)
+            scale = ttk.Scale(grid, from_=0, to=10, orient="horizontal", length=170,
+                              command=lambda v, t=tr, var=var: self._slide(t, var, v))
+            scale.set(var.get())
+            scale.grid(row=r, column=2)
+            ttk.Label(grid, text=tr["high"], style="PanelMuted.TLabel").grid(row=r, column=3, sticky="w", padx=(4, 8))
+            self.trait_val[tr["id"]].grid(row=r, column=4)
+            self.trait_say[tr["id"]].grid(row=r + 1, column=0, columnspan=5, sticky="w", pady=(0, 6))
+            self.trait_scales[tr["id"]] = scale
+            self._paint(tr, var.get())
+
+        ttk.Label(tab, text="Anything else about how it talks", style="Panel.TLabel").pack(anchor="w", pady=(6, 2))
+        self.extra = tk.Text(tab, height=2, width=56, wrap="word", relief="solid", borderwidth=1,
+                             background=app.palette["bg"], foreground=app.palette["text"],
+                             insertbackground=app.palette["text"], font=(app.family, app.size))
+        self.extra.insert("1.0", saved.get("extra", ""))
+        self.extra.pack(anchor="w", fill="x")
+        ttk.Label(tab, text="Personality only changes wording, never facts or citations. "
+                            "Discord uses the sliders too, but not your name.",
+                  style="PanelMuted.TLabel", wraplength=470).pack(anchor="w", pady=(6, 0))
+        ttk.Button(tab, text=f"Reset to {name}'s defaults", command=self._reset).pack(anchor="w", pady=(8, 0))
+
+    def _slide(self, tr: Dict[str, Any], var: Any, value: str) -> None:
+        v = int(round(float(value)))
+        var.set(v)
+        self._paint(tr, v)
+
+    def _paint(self, tr: Dict[str, Any], v: int) -> None:
+        from .persona import _band
+        self.trait_val[tr["id"]].configure(text=str(v))
+        self.trait_say[tr["id"]].configure(text=tr["bands"][_band(v)] or "No instruction: the model's natural tone.")
+
+    def _reset(self) -> None:
+        for tr in self.traits:
+            self.trait_vars[tr["id"]].set(tr["default"])
+            self.trait_scales[tr["id"]].set(tr["default"])
+            self._paint(tr, tr["default"])
+        self.user_name.set("")
+        self.extra.delete("1.0", "end")
+
+    def personality(self) -> Dict[str, Any]:
+        traits: Dict[str, Optional[int]] = {}
+        for tr in self.traits:
+            v = int(self.trait_vars[tr["id"]].get())
+            traits[tr["id"]] = None if v == tr["default"] else v
+        return {"traits": traits, "user_name": self.user_name.get(), "extra": self.extra.get("1.0", "end").strip()}
 
     def _current(self) -> Dict[str, Any]:
         return {"theme": self.theme.get(), "primary": self.primary, "secondary": self.secondary}
@@ -933,7 +1018,7 @@ class SettingsDialog:
             self.preview()
 
     def save(self) -> None:
-        self.app.c.save_settings(**self._current())
+        self.app.c.save_settings(**self._current(), personality=self.personality())
         self.app.apply_theme(self.app.c.settings)
         self.win.destroy()
 

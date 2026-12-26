@@ -7,7 +7,7 @@ from .llm import ChatResponse, LLMError, OllamaClient
 from .persona import Persona, init_persona
 from .search import DuckDuckGoSearch, SearchResult, SearxngSearch
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 __all__ = [
     "ask", "EFFORTS", "Researcher", "Result", "Source", "Draft", "Config", "DrafterSpec",

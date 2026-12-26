@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Union
 
 from .config import EFFORTS
 from .files import BINARY_EXT, OutputFile, safe_relpath
+from .persona import clean_personality
 from .theme import DEFAULT_PRIMARY, DEFAULT_SECONDARY, THEMES, parse_hex, to_hex
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
@@ -29,6 +30,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "effort": "medium",
     "write_files": False,
     "output_dir": "",           # desktop app: where written files are saved ("" = ~/SHEP_outputs)
+    "personality": {"traits": {}, "user_name": "", "extra": ""},   # changes to the persona's sliders
 }
 _ID = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 
@@ -47,6 +49,8 @@ def _atomic_write(path: Path, data: str) -> None:
 def clean_settings(values: Dict[str, Any], base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Validate settings; unknown keys are dropped, bad values keep the previous value."""
     out = dict(base or DEFAULT_SETTINGS)
+    if not isinstance(out.get("personality"), dict):
+        out["personality"] = clean_personality({})
     for key, value in (values or {}).items():
         if key == "theme" and value in THEMES:
             out[key] = value
@@ -61,6 +65,8 @@ def clean_settings(values: Dict[str, Any], base: Optional[Dict[str, Any]] = None
             out[key] = bool(value)
         elif key == "output_dir" and isinstance(value, str):
             out[key] = value.strip()
+        elif key == "personality":
+            out[key] = clean_personality(value, out.get("personality"))
     return out
 
 
