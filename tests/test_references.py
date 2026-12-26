@@ -137,3 +137,52 @@ def test_low_effort_doesnt_search():
     a = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm(), images=images)
     a.ask("Use python to make a desk lamp", mode="cad", effort="low")
     assert images.queries == [] and llm.breakdowns == []
+
+
+class SeeingLLM(PyLLM):
+    def __init__(self, **kw):
+        super().__init__(mode="direct", **kw)
+        self.seen = []
+
+    def chat(self, model, messages, **kw):
+        system, last = messages[0]["content"], messages[-1]
+        if "Describe the attached picture" in system:
+            self.seen.append(("describe", model, len(last.get("images", []))))
+            return ChatResponse("A photo of a red bicycle leaning on a brick wall. A sign reads 'NO PARKING'.")
+        if "Think the problem through" in system:
+            self.seen.append(("direct", model, len(last.get("images", []))))
+            assert "red bicycle" in last["content"]           # the description travels with the file
+            return ChatResponse("It's a red bicycle against a brick wall, under a NO PARKING sign.")
+        return super().chat(model, messages, **kw)
+
+
+def test_chat_looks_at_attached_pictures():
+    llm = SeeingLLM()
+    a = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher())
+    events = []
+    res = a.ask("What's in this photo?", mode="chat", files=load_bytes([("IMG_2041.jpg", png())]),
+                on_event=lambda s, m, d: events.append((s, m)))
+    assert ("describe", "qwen3-vl:8b", 1) in llm.seen and ("direct", "qwen3-vl:8b", 1) in llm.seen
+    assert "red bicycle" in res.answer
+    assert any("answering with qwen3-vl:8b" in m for _, m in events)
+
+
+def test_writer_that_reviews_the_drafts_is_asked_again():
+    from test_pipeline import FakeLLM
+
+    class Meta(FakeLLM):
+        def __init__(self):
+            super().__init__(solve_on_round=1)
+            self.writes = 0
+
+        def chat(self, model, messages, **kw):
+            if "writing the final answer" in messages[0]["content"]:
+                self.writes += 1
+                if self.writes == 1:
+                    return ChatResponse("After a thorough review, I determine that the provided review is accurate.")
+                assert "Don't mention drafts" in messages[-1]["content"]
+                return ChatResponse("Widgets are small gadgets [N1].")
+            return super().chat(model, messages, **kw)
+    llm = Meta()
+    res = Assistant(Config(max_rounds=1), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask("What are widgets?")
+    assert llm.writes == 2 and res.answer.startswith("Widgets are small gadgets")

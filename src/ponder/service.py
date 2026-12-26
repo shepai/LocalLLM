@@ -159,7 +159,8 @@ class Assistant:
             mode, res = self.resolve_mode(mid)
             out.append({"id": mid, "name": mode.name, "description": mode.description,
                         "effort": mode.effort, "write_files": mode.write_files, "tools": list(mode.tools),
-                        "tier": res.tier, "models": res.models, "missing": res.missing})
+                        "tier": res.tier, "tiers": res.tiers, "main_tier": res.tiers.get("model", res.tier),
+                        "models": res.models, "missing": res.missing})
         return out
 
     def ask(

@@ -110,12 +110,22 @@ JUDGE_SCHEMA = {
 # --- 6. write --------------------------------------------------------------------
 WRITE_SYSTEM = """{voice}
 
-You are writing the final answer to the user's question.
+You are writing the final answer to the user's question, for the user. Answer the question
+itself: never review, grade or mention the drafts, the review or how the answer was made.
 Base it on the research notes, and on the drafts and review if they're given. Lead with the answer. Prefer the consensus,
 drop unsupported claims, and where sources conflict say so and say which is more credible.
 If gaps remain, state them briefly. Cite notes inline by id, like [N3] or [N2, N5], and
 attached files like [F1].
 Today's date is {today}. """ + UNTRUSTED_NOTE
+
+PICTURE_DESCRIBE_SYSTEM = """Describe the attached picture for someone who can't see it, so they can answer
+questions about it. Say what it is (photo, screenshot, drawing, diagram, document), what's in it
+and where, the setting, colours and sizes where they matter, and anything unusual. Copy out any
+readable text exactly. Describe people by what they're doing and wearing; don't say who they are
+from their face. Be factual: say "it looks like" when unsure. A short paragraph or a few bullets."""
+
+PICTURE_NOTE = """The user attached the picture(s) shown with this message. Look at them and answer
+from what you can see. If something isn't clear in the picture, say so."""
 
 DIRECT_SYSTEM = """{voice}
 

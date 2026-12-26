@@ -282,10 +282,16 @@ class Researcher:
 
     def _ask(self, stage: str, model: str, system: str, user: str, *, temperature: float = 0.6,
              think: Optional[bool] = None, history: Optional[List[Message]] = None,
-             stream: bool = False) -> str:
-        messages = [{"role": "system", "content": system}, *(history or []), {"role": "user", "content": user}]
+             stream: bool = False, images: Optional[List[bytes]] = None,
+             max_tokens: Optional[int] = None) -> str:
+        last: Dict[str, Any] = {"role": "user", "content": user}
+        if images:
+            last["images"] = [base64.b64encode(b).decode() for b in images]
+        messages = [{"role": "system", "content": system}, *(history or []), last]
         live = None
         extra = self._llm_options()
+        if max_tokens and extra:
+            extra["max_tokens"] = max_tokens
         if stream and self.on_token and self.config.stream and getattr(self.llm, "supports_streaming", False):
             emit = self.on_token
             live = LiveAnswer(emit, lambda text: renumber_citations(text, self.pad.notes, self.files)[0])
@@ -601,18 +607,55 @@ class Researcher:
             user += f"\n\nDrafts:\n{drafts_text}"
         if review:
             user += f"\n\nReview:\n{json.dumps(review, indent=2)}"
-        return self._ask(
-            "write", c.model_for("writer"), self._writer_system(P.WRITE_SYSTEM),
-            self._with_files(question, user), temperature=0.3, think=c.thinks("write"), stream=True,
-        )
+        user += f"\n\nNow write the answer to the user's question: {question}"
+        system = self._writer_system(P.WRITE_SYSTEM)
+        text = self._ask("write", c.model_for("writer"), system, self._with_files(question, user),
+                         temperature=0.3, think=c.thinks("write"), stream=True)
+        if _META.search(text[:600]):     # small models sometimes review the drafts instead of answering
+            self.trace.log("write", "the answer talked about the drafts instead of the question: rewriting it")
+            text = self._ask("write", c.model_for("writer"), system,
+                             self._with_files(question, user + "\n\nAnswer the question itself, for the user. Don't "
+                                              "mention drafts, reviews, notes or how the answer was made."),
+                             temperature=0.2, think=c.thinks("write"), stream=True)
+        return text
 
     def answer_directly(self, message: str, history: Optional[List[Message]] = None,
                         question: Optional[str] = None) -> str:
         c = self.config
         system = self._writer_system(P.DIRECT_SYSTEM, knowledge=self.persona.knowledge_block())
+        pictures = self._pictures()
+        if pictures and c.vision_model:
+            self.trace.log("direct", f"answering with {c.vision_model}, which can see the picture(s)")
+            return self._ask("direct", str(c.vision_model), system + "\n\n" + P.PICTURE_NOTE,
+                             self._with_files(question or message, message), temperature=0.4, think=False,
+                             history=history, stream=True, images=[f.data for f in pictures[:4]])  # type: ignore[misc]
         return self._ask("direct", c.model_for("writer"), system,
                          self._with_files(question or message, message),
                          temperature=0.5, think=c.thinks("direct"), history=history, stream=True)
+
+    def _pictures(self) -> List[InputFile]:
+        return [f for f in self.files if f.data and f.path.lower().endswith((".png", ".jpg", ".jpeg"))]
+
+    def _see_pictures(self) -> None:
+        """Describe attached pictures in words, so every step (routing, research, writing) knows
+        what they show, not just their file names."""
+        c = self.config
+        pictures = self._pictures()
+        if not pictures:
+            return
+        if not c.vision_model:
+            self.trace.log("look", "no vision model in this mode, so the picture(s) can't be looked at")
+            for f in pictures:
+                f.text += " (no vision model was available to look at it)"
+            return
+        for f in pictures[:6]:
+            self.trace.log("look", f"looking at {f.path} with {c.vision_model}")
+            desc = self._ask("look", str(c.vision_model), P.PICTURE_DESCRIBE_SYSTEM,
+                             f"Describe this picture ({f.path}).", temperature=0.2, think=False,
+                             images=[f.data], max_tokens=600).strip()  # type: ignore[list-item]
+            if desc:
+                f.text = f"{f.text}\nWhat the picture shows (described by {c.vision_model}):\n{desc}"
+                self.trace.log("look", f"{f.path}: {desc[:160]}")
 
     # ----- main entry ------------------------------------------------------------
     def run(self, question: str, history: Optional[List[Message]] = None,
@@ -636,6 +679,8 @@ class Researcher:
         original = question
         self.trace.log("effort", c.describe() + (", writing files" if output else ""))
 
+        if not self._designs():          # 3D design mode uses pictures as references instead
+            self._see_pictures()
         mode, question = self.route(question, history)
         if mode == "design":
             return self.design(original, question, history, start)
@@ -1284,6 +1329,8 @@ class Researcher:
 
 
 _LANG = {"openscad": "OpenSCAD code", "python": "Python script"}
+_META = re.compile(r"\b(the (provided |above )?(review|drafts?)\b|all (three|the) drafts|analyst, sceptic|"
+                   r"sceptic|synthesi[sz]er|as an expert in AI|research notes \(N\d+\s*[-–]\s*N\d+\))", re.I)
 
 
 def _same_python(a: str, b: str) -> bool:

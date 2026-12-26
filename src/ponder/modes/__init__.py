@@ -77,37 +77,45 @@ def _installed(name: str, have: Iterable[str]) -> bool:
 
 
 def resolve(mode: Mode, installed: Optional[Iterable[str]]) -> Resolved:
-    """Pick a model per role. installed=None means we can't tell (use full, report "unknown")."""
+    """Pick a model per role. installed=None means we can't tell (use full, report "unknown").
+
+    The main and vision models are each the best one downloaded (full, then mid, then lite), so
+    pulling one bigger model is never ignored because another of its tier is missing. The fast
+    model comes from the main model's tier if it's there, else the next smaller tier, so it's never
+    bigger than it needs to be."""
     models: Dict[str, str] = {}
     tiers: Dict[str, str] = {}
     missing: List[str] = []
     have = list(installed) if installed is not None else None
-    # prefer a whole tier that's fully downloaded, so models of one size are used together
-    complete: Optional[Tuple[str, Dict[str, str]]] = None
-    if have is not None:
-        for tier_name, s in (("full", mode.full), ("mid", mode.mid), ("lite", mode.lite)):
-            if s and all(_installed(v, have) for v in s.values()):
-                complete = (tier_name, s)
-                break
-    for role in ROLES:
-        if complete and complete[1].get(role):
-            models[role], tiers[role] = complete[1][role], complete[0]
-            continue
-        full, mid, lite = mode.full.get(role), mode.mid.get(role), mode.lite.get(role)
-        if not full and not lite and not mid:
-            continue
+    order = [("full", mode.full), ("mid", mode.mid), ("lite", mode.lite)]
+
+    # pictures are optional outside 3D design: without a vision model, chats just can't see them
+    optional = {"vision_model"} if not (mode.uses("openscad") or mode.uses("python")) else set()
+
+    def pick(role: str, indexes: List[int]) -> None:
+        names = [(order[k][0], order[k][1].get(role)) for k in indexes]
+        names = [(tier, name) for tier, name in names if name]
+        if not names:
+            return
+        if role in optional and have is not None and not any(_installed(n, have) for _, n in names):  # type: ignore[arg-type]
+            return
         if have is None:
-            models[role], tiers[role] = (full or lite), "unknown"  # type: ignore[assignment]
-        elif full and _installed(full, have):
-            models[role], tiers[role] = full, "full"
-        elif mid and _installed(mid, have):
-            models[role], tiers[role] = mid, "mid"
-        elif lite and _installed(lite, have):
-            models[role], tiers[role] = lite, "lite"
-        else:
-            models[role], tiers[role] = (full or lite), "missing"  # type: ignore[assignment]
-            missing.append(full or lite)  # type: ignore[arg-type]
-    return Resolved(models, tiers, missing)
+            models[role], tiers[role] = names[0][1], "unknown"  # type: ignore[assignment]
+            return
+        for tier, name in names:
+            if _installed(name, have):  # type: ignore[arg-type]
+                models[role], tiers[role] = name, tier  # type: ignore[assignment]
+                return
+        want = next(n for _, n in [(t_, s.get(role)) for t_, s in order] if n)
+        models[role], tiers[role] = want, "missing"  # type: ignore[assignment]
+        if want not in missing:
+            missing.append(want)  # type: ignore[arg-type]
+
+    pick("model", [0, 1, 2])
+    pick("vision_model", [0, 1, 2])
+    main_tier = {"full": 0, "mid": 1, "lite": 2}.get(tiers.get("model", ""), 0)
+    pick("fast_model", list(range(main_tier, 3)) + list(range(main_tier - 1, -1, -1)))
+    return Resolved({r: models[r] for r in ROLES if r in models}, {r: tiers[r] for r in ROLES if r in tiers}, missing)
 
 
 @dataclass

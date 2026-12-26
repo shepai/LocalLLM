@@ -36,14 +36,17 @@ prompt = ""
 [modes.chat.full]
 model = "qwen3:14b"        # 9.3 GB
 fast_model = "qwen3:8b"    # 5.2 GB
+vision_model = "qwen3-vl:8b"   # looks at pictures you attach
 
 [modes.chat.mid]
 model = "qwen3:14b"
 fast_model = "qwen3:4b"
+vision_model = "qwen3-vl:8b"
 
 [modes.chat.lite]
 model = "qwen3:4b"         # 2.5 GB
 fast_model = "qwen3:1.7b"  # 1.4 GB
+vision_model = "qwen3-vl:4b"
 
 
 [modes.cad]
@@ -90,14 +93,17 @@ you're unsure of rather than guessing an API."""
 [modes.code.full]
 model = "qwen3-coder:30b"
 fast_model = "qwen3:8b"
+vision_model = "qwen3-vl:8b"
 
 [modes.code.mid]
 model = "qwen2.5-coder:14b"
 fast_model = "qwen3:4b"
+vision_model = "qwen3-vl:8b"
 
 [modes.code.lite]
 model = "qwen2.5-coder:7b"
 fast_model = "qwen3:4b"
+vision_model = "qwen3-vl:4b"
 
 
 [modes.research]
@@ -113,11 +119,14 @@ methods and findings across papers, and note limitations."""
 [modes.research.full]
 model = "qwen3:30b"        # 19 GB MoE, 256K context
 fast_model = "qwen3:8b"
+vision_model = "qwen3-vl:8b"
 
 [modes.research.mid]
 model = "qwen3:14b"
 fast_model = "qwen3:4b"
+vision_model = "qwen3-vl:8b"
 
 [modes.research.lite]
 model = "qwen3:8b"
 fast_model = "qwen3:4b"
+vision_model = "qwen3-vl:4b"

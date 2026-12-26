@@ -236,3 +236,19 @@ def test_shape_hint_from_volume():
     assert "like a solid sphere" in ball.shape_hint()
     can = RenderResult(True, size=(50.0, 50.0, 80.0), volume=157_080.0)
     assert "like a solid cylinder" in can.shape_hint()
+
+
+def test_best_model_per_role_not_whole_tiers():
+    from ponder.modes import BUILTIN, load_modes
+    modes = load_modes(BUILTIN)
+    cad, chat = modes.modes["cad"], modes.modes["chat"]
+    # the 14B coder is downloaded but its 8B vision partner isn't: still use the 14B coder
+    r = resolve(cad, ["qwen2.5-coder:14b", "qwen3:4b", "qwen3-vl:4b", "qwen2.5-coder:7b", "qwen3:8b"])
+    assert r.models == {"model": "qwen2.5-coder:14b", "fast_model": "qwen3:4b", "vision_model": "qwen3-vl:4b"}
+    assert r.tiers["model"] == "mid" and r.missing == []
+    # a full-tier fast model is downloaded but the main model is lite: use the lite fast model
+    r = resolve(chat, ["qwen3:8b", "qwen3:4b", "qwen3:1.7b"])
+    assert r.models == {"model": "qwen3:4b", "fast_model": "qwen3:1.7b"} and r.tier == "lite"
+    # nothing downloaded: ask for the full models
+    r = resolve(chat, [])
+    assert r.tier == "missing" and r.missing == ["qwen3:14b", "qwen3:8b"]

@@ -62,9 +62,11 @@ channel stays in that mode until you change it.
 | **Coding** | writing, explaining and fixing code | qwen3-coder:30b + qwen3:8b | qwen2.5-coder:14b + qwen3:4b | qwen2.5-coder:7b + qwen3:4b |
 | **Research** | literature reviews and paper writing | qwen3:30b + qwen3:8b | qwen3:14b + qwen3:4b | qwen3:8b + qwen3:4b |
 
-**Full, mid or lite.** SHEP uses the full models by default. If a whole tier is downloaded it uses
-that tier; otherwise, for each model, it falls back from full to mid to lite, so
-`shep models pull --mid` or `--lite` on a smaller PC just works, and a mix is fine too. `shep models` shows what's downloaded and what each mode will use; the web page
+**Full, mid or lite.** SHEP uses the best model you've downloaded for each job: the main model and
+the vision model each fall back from full to mid to lite on their own, so pulling one bigger model
+is always used. The fast model comes from the main model's tier when it can, so it stays small.
+`shep models pull --mid` or `--lite` on a smaller PC just works, and a mix is fine too. The label
+next to the mode picker follows the main model; hover over it to see every model in use. `shep models` shows what's downloaded and what each mode will use; the web page
 shows "lite" or "models missing" next to the mode picker. The 30B models are 19 GB, so they run
 fully on the GPU with 24 GB of VRAM. With less they still run, but slower, because Ollama puts part
 of the model on the CPU. That's the main reason to choose lite.
@@ -365,7 +367,10 @@ page) to attach text, code, PDFs, Word files, pictures (PNG or JPEG) and STL mod
 uploaded to a temporary folder on the SHEP PC (`~/.shep/uploads`) as soon as you attach it, so
 you can see it's there before you send; files are up to 200 MB each (`shep serve
 --max-upload-mb 500` to change), and the temporary copies are deleted once the answer is done, or
-after a day if you never send them. Pictures and models are used by 3D design mode. Tick **SHEP can write files** to get a download box with each file
+after a day if you never send them. In every mode SHEP's vision model looks at attached pictures and describes them, so
+questions like "what's in this photo?" or "what does this error screenshot say?" are answered from
+what's actually in the picture (direct answers come from the vision model itself, looking at it). In
+3D design mode, pictures and STL models are used as references. Tick **SHEP can write files** to get a download box with each file
 (previewable) and a zip of everything.
 
 Other sites can be allowed with `--allow-origin https://example.com`; `--no-site` turns the

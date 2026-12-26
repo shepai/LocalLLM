@@ -509,7 +509,7 @@ class GuiApp:
         if m.get("effort"):
             self.effort.set(m["effort"])
         self.write_files.set(bool(m.get("write_files")))
-        tier = str(m.get("tier") or "")
+        tier = "missing" if m.get("tier") == "missing" else str(m.get("main_tier") or m.get("tier") or "")
         self.tier_lbl.configure(text={"missing": "models missing: shep models pull", "lite": "lite models",
                                       "mid": "mid models", "mixed": "some smaller models"}.get(tier, ""))
         if save:
