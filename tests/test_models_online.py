@@ -114,6 +114,7 @@ class FindLLM(PyLLM):
 
 def test_find_existing_model_downloads_shows_and_credits_it(monkeypatch):
     monkeypatch.setattr(MO, "_get", fake_web(box_stl()))
+    monkeypatch.setattr(MO, "_post", lambda *a, **k: b'{"data": {"result": {"items": []}}}')
     monkeypatch.delenv("SHEP_THINGIVERSE_TOKEN", raising=False)
     a = Assistant(Config(), llm=FindLLM(), search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm())
     res = a.ask("go online and find an existing Toyota Hilux model and show me it", mode="cad", effort="medium")
@@ -137,7 +138,7 @@ def test_nothing_found_says_how_to_help(monkeypatch):
     monkeypatch.setattr(MO, "_get", lambda *a, **k: b"<html>nothing</html>")
     a = Assistant(Config(), llm=FindLLM(), search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm())
     res = a.ask("find an existing model of a portal 2 core online", mode="cad", effort="low")
-    assert not res.files and "Paste a link" in res.answer and "SHEP_THINGIVERSE_TOKEN" in res.answer
+    assert not res.files and "paste a link" in res.answer and "Printables" in res.answer
 
 
 def test_follow_ups_edit_the_last_model(tmp_path):
@@ -230,3 +231,84 @@ def test_chat_mode_finds_the_model_the_chat_was_about(monkeypatch):
     assert any(f.path.endswith(".stl") for f in res.files)
     plain = a.ask("find me a good recipe online for pancakes", mode="chat", effort="low")
     assert not any(f.path.endswith(".stl") for f in plain.files)
+
+
+def threemf(scale=1.0):
+    """A 3MF with a component (in a separate model file) placed by a build transform."""
+    mesh = ("<object id='1' type='model'><mesh><vertices>" +
+            "".join(f"<vertex x='{x}' y='{y}' z='{z}'/>" for x, y, z in
+                    [(0, 0, 0), (10, 0, 0), (0, 10, 0), (0, 0, 10)]) +
+            "</vertices><triangles><triangle v1='0' v2='2' v3='1'/><triangle v1='0' v2='1' v3='3'/>"
+            "<triangle v1='0' v2='3' v3='2'/><triangle v1='1' v2='2' v3='3'/></triangles></mesh></object>")
+    ns = "xmlns='http://schemas.microsoft.com/3dmanufacturing/core/2015/02' " \
+         "xmlns:p='http://schemas.microsoft.com/3dmanufacturing/production/2015/06'"
+    part = f"<model {ns}><resources>{mesh}</resources></model>"
+    main = (f"<model {ns}><resources><object id='2' type='model'><components>"
+            f"<component p:path='/3D/Objects/part.model' objectid='1' transform='{scale} 0 0 0 {scale} 0 0 0 {scale} 0 0 0'/>"
+            "</components></object></resources><build><item objectid='2' transform='1 0 0 0 1 0 0 0 1 5 0 0'/></build></model>")
+    return zipped(**{"3D/3dmodel.model": main, "3D/Objects/part.model": part, "[Content_Types].xml": "<x/>"})
+
+
+def test_3mf_files_become_stls():
+    from ponder.mesh import mesh_stats, stl_triangles
+    stl = MO.threemf_to_stl(threemf(2.0))
+    assert stl and is_stl(stl)
+    size, vol, n, lo = mesh_stats(stl_triangles(stl))
+    assert n == 4 and size == pytest.approx((20, 20, 20)) and lo == pytest.approx((5, 0, 0))
+    assert [n for n, _ in unpack("cube.3mf", threemf())] == ["cube.stl"]
+    assert [n for n, _ in unpack("pack.zip", zipped(**{"a/cube.3mf": threemf()}))] == ["cube.stl"]
+    assert MO.threemf_to_stl(b"PK not a zip") is None
+
+
+def fake_printables(calls, stl_bytes):
+    def post(url, payload, timeout=0):
+        assert url == "https://api.printables.com/graphql/"
+        q, v = payload["query"], payload["variables"]
+        calls.append((q.split("(")[0], v))
+        if q.startswith("query SearchModels"):
+            return json.dumps({"data": {"result": {"items": [{"id": "11"}, {"id": "12"}]}}}).encode()
+        if q.startswith("query ModelFiles"):
+            if v["id"] == "12":
+                return json.dumps({"data": {"model": {"id": "12", "stls": []}}}).encode()
+            return json.dumps({"data": {"model": {"id": "11", "name": "Toyota Hilux 1:24", "slug": "toyota-hilux",
+                               "user": {"publicUsername": "maker"},
+                               "stls": [{"id": "1", "name": "wheel.stl", "fileSize": 100},
+                                        {"id": "2", "name": "body.stl", "fileSize": 5000},
+                                        {"id": "3", "name": "huge.stl", "fileSize": 10**9}]}}}).encode()
+        if q.startswith("query ModelLicense"):
+            return json.dumps({"errors": [{"message": "Cannot query field license"}]}).encode()
+        if q.startswith("mutation GetDownloadLink"):
+            assert v["fileType"] == "stl" and v["source"] == "model_detail" and v["modelId"] == "11"
+            return json.dumps({"data": {"getDownloadLink": {"ok": True, "output": {
+                "link": f"https://files.printables.com/{v['id']}.stl"}}}}).encode()
+        raise AssertionError(q)
+    return post
+
+
+def test_printables_search_and_download_links():
+    calls = []
+    hits = MO.Printables(fake_printables(calls, box_stl())).search("toyota hilux", 2)
+    assert len(hits) == 1
+    h = hits[0]
+    assert (h.title, h.author, h.page, h.source) == ("Toyota Hilux 1:24", "maker",
+                                                     "https://www.printables.com/model/11-toyota-hilux", "printables")
+    assert [n for n, _ in h.files] == ["body.stl", "wheel.stl"]       # biggest first, the 1 GB file skipped
+    assert h.license == ""                                             # licence lookup failing is fine
+    assert calls[0] == ("query SearchModels", {"query": "toyota hilux", "limit": 8})
+    assert MO.Printables.model_id("https://www.printables.com/model/123456-hilux-body") == "123456"
+    assert MO.Printables.model_id("https://www.printables.com/de/model/77") == "77"
+
+
+def test_printables_comes_first_and_links_work(monkeypatch):
+    calls = []
+    monkeypatch.setattr(MO, "_post", fake_printables(calls, box_stl()))
+    monkeypatch.setattr(MO, "_get", lambda url, *a, **k: box_stl())
+    a = Assistant(Config(), llm=FindLLM(), search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm())
+    res = a.ask("find an existing toyota hilux model online", mode="cad", effort="low")
+    assert [f.path for f in res.files if f.path.endswith(".stl")] == \
+        ["models/1_toyota_hilux_1_24/body.stl", "models/1_toyota_hilux_1_24/wheel.stl"]
+    assert "[Toyota Hilux 1:24](https://www.printables.com/model/11-toyota-hilux)** by maker" in res.answer
+    calls.clear()
+    res = a.ask("download https://www.printables.com/model/11-toyota-hilux", mode="cad", effort="low")
+    assert calls[0] == ("query ModelFiles", {"id": "11"}) and not any(c[0] == "query SearchModels" for c in calls)
+    assert any(f.path.endswith("body.stl") for f in res.files)

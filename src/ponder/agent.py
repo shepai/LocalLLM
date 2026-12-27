@@ -1183,18 +1183,29 @@ class Researcher:
         """Find existing models (a link in the request, Thingiverse, or pages linking STLs), download
         them, render previews, and hand them back with their credits and licences."""
         from .mesh import mesh_stats, render_views, stl_triangles
-        from .models_online import Thingiverse, WebModels, download, thingiverse_token
+        from .models_online import Printables, Thingiverse, WebModels, download, thingiverse_token
         c = self.config
         problems: List[str] = []
         want = {"low": 1, "medium": 3, "high": 4, "extra": 5}.get(c.effort, 3)
         hits: List[Any] = []
         web = WebModels(self.search)
+        printables = Printables()
         for url in re.findall(r"https?://[^\s)>\]]+", original)[:3]:
             url = url.rstrip(".,;")
             self.trace.log("models", f"reading {url}")
             name = urllib.parse.unquote(url.split("?")[0].rsplit("/", 1)[-1]) or "model.stl"
             from .models_online import ModelHit, github_raw
-            if re.search(r"\.(stl|zip)$", url.split("?")[0], re.I):
+            pid = Printables.model_id(url)
+            if pid:
+                try:
+                    hit = printables.model(pid)
+                except Exception:
+                    hit = None
+                if hit:
+                    hits.append(hit)
+                else:
+                    problems.append(f"Couldn't get the files for {url} from Printables.")
+            elif re.search(r"\.(stl|3mf|zip)$", url.split("?")[0], re.I):
                 hits.append(ModelHit(name, url, "link", files=[(name, github_raw(url))]))
             else:
                 hit = web.from_page(url)
@@ -1215,8 +1226,13 @@ class Researcher:
                 r"\b(go online|online|find|download|search for|search|look up|get me|existing|a|an|the|me|"
                 r"model|models|stl|file|files|and|show|it|for|of|please|can you)\b", " ", original.lower()).strip()
             query = " ".join(query.split())[:80] or original[:80]
+            self.trace.log("models", f"searching Printables for: {query}")
+            try:
+                hits += printables.search(query, want)
+            except Exception as e:
+                problems.append(f"Printables search failed ({type(e).__name__}: {e}).")
             token = thingiverse_token()
-            if token:
+            if token and len(hits) < want:
                 self.trace.log("models", f"searching Thingiverse for: {query}")
                 try:
                     hits += Thingiverse(token).search(query, want)
@@ -1269,10 +1285,8 @@ class Researcher:
             out.append(OutputFile("models/SOURCES.md", "\n".join(credits)))
         elapsed = time.monotonic() - start
         if not found:
-            tip = ("" if thingiverse_token() else " Setting a Thingiverse app token (SHEP_THINGIVERSE_TOKEN) gives "
-                   "SHEP a much bigger library to search.")
-            answer = ("I couldn't find a downloadable STL for that. Paste a link to a model page or an .stl/.zip file "
-                      "and I'll fetch it." + tip)
+            answer = ("I couldn't find a downloadable STL for that on Printables or the web. Try other words (\"hilux "
+                      "body 1:24\"), or paste a link to a model page or an .stl/.3mf/.zip file and I'll fetch it.")
             if problems:
                 answer += "\n\n" + "\n".join(f"- {p}" for p in problems[:4])
             return Result(original, answer, "design", [], 0, [], [], {}, self.trace, c.effort, elapsed, [],

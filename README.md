@@ -168,21 +168,26 @@ The Python helpers have the same three (`silhouette`, `loft`, `wheel_set`). They
 uses, so it opens in OpenSCAD on its own.
 
 **Existing models from the web.** Ask "find an existing Toyota Hilux model online" or paste a
-link (a `.stl` or `.zip` file, a GitHub file or folder, or a model page) and SHEP downloads the STLs
+link (a Printables model, a `.stl`, `.3mf` or `.zip` file, a GitHub file or folder, or a model page) and SHEP downloads the STLs
 instead of designing from scratch. This works from chat mode too, when the conversation is about
 3D models. It searches:
 
 1. the link you gave, if any;
-2. Thingiverse, if you set an app token: `setx SHEP_THINGIVERSE_TOKEN "your-token"` (Windows) or
-   `export SHEP_THINGIVERSE_TOKEN=...`, then restart SHEP. You get a token by creating an app at
-   thingiverse.com/apps/create;
-3. the web, for pages that link STL files directly (GitHub repositories, project pages, ...).
+2. Printables, through the GraphQL API its own website uses. No account or key is needed, but it isn't
+   an official, documented API, so if Printables changes it this step may stop working until SHEP is
+   updated;
+3. Thingiverse, only if you have an app token (`setx SHEP_THINGIVERSE_TOKEN "your-token"`). New
+   Thingiverse apps currently can't be created, so most people will skip this;
+4. the web, for pages that link STL files directly (GitHub repositories, project pages, ...).
+
+3MF files (common on Printables) are converted to STL, including multi-part ones; colours and print
+settings are dropped.
 
 Up to 3 models (5 on extra effort) come back with preview renders, the 3D viewer (buttons switch
 between files), the STLs, and `models/SOURCES.md` with each model's page, author and licence. Check
-the licence before you share or sell prints. Zips are unpacked (STLs only), and files over 100 MB
-are skipped. Sites that need a login, such as Printables or Cults3D downloads, often don't hand
-files to scripts: download those yourself and attach them.
+the licence before you share or sell prints. Zips are unpacked (STLs and 3MFs only), and files over
+100 MB are skipped. Sites that need a login or block scripts (Thingiverse pages, Cults3D, MakerWorld)
+won't hand files over: download those yourself and attach them.
 
 **Editing what it found (or made).** Just say what to change in the same chat: "make it 20% bigger",
 "cut a 5 mm hole through the middle", "scale model 2 by half". SHEP attaches the last answer's STLs

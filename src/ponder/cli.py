@@ -202,8 +202,8 @@ def _check(cfg: Config) -> int:
                          if pm.available else "numpy/manifold3d not found — for Python designs and STL editing: "
                          "pip install manifold3d numpy"))
     from .models_online import thingiverse_token
-    print("models   " + ("Thingiverse token set: SHEP searches Thingiverse, then the web" if thingiverse_token()
-                         else "searches the web for pages with STL files (set SHEP_THINGIVERSE_TOKEN to add Thingiverse)"))
+    print("models   finds existing models on Printables, " + ("Thingiverse (token set) " if thingiverse_token() else "")
+          + "and web pages that link STL files")
     return 0
 
 
