@@ -406,6 +406,18 @@ class _Handler(BaseHTTPRequestHandler):
                 workspace=store.home / "workspaces" / chat["id"],      # code runs here, kept for the chat
             )
             payload = result.to_dict()
+            if result.files and mode == "code" and result.mode != "code":
+                # code written without running it: put it in the chat's project folder too, so "run it" works
+                from .runner import Workspace
+                ws = Workspace(store.home / "workspaces" / chat["id"])
+                for f in result.files:
+                    try:
+                        if f.data is not None:
+                            ws.put(f.path, f.data)
+                        else:
+                            ws.write(f.path, f.content)
+                    except (ValueError, OSError):
+                        pass
             if result.files:
                 payload["files_id"] = store.save_outputs(result.files, chat["id"])
                 payload["files_expires"] = store.content.expires(payload["files_id"])

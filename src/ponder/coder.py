@@ -127,6 +127,38 @@ def syntax_note(path: str, content: str) -> str:
     return ""
 
 
+_OURS = re.compile(r"\n*\**Commands I ran\**:?.*?(?=\n\n(?!- )|\Z)|\n*The project folder on your PC:[^\n]*|"
+                   r"\n*\*\*Output of the last run\*\*\n```.*?```", re.S)
+
+
+def earlier_messages(history: Optional[List[Dict[str, str]]], n: int = 6) -> str:
+    """The last few messages, without the sections SHEP adds to its own answers (commands, folder,
+    output), which small models otherwise copy into new answers as if they'd just happened."""
+    lines = []
+    for m in (history or [])[-n:]:
+        text = _OURS.sub("", str(m.get("content", ""))).strip()
+        who = "User" if m.get("role") == "user" else "You (earlier)"
+        lines.append(f"{who}: {text[:700]}")
+    return "\n".join(lines)
+
+
+def current_code(ws: Workspace, limit: int = 14_000) -> str:
+    """The text of the folder's source files, newest first, so follow-ups know what the code is now."""
+    items = sorted(ws.files().items(), key=lambda kv: (not kv[0].endswith(".py"), -kv[1][1]))
+    out, used = [], 0
+    for path, (size, _) in items:
+        if size > 8000 or not path.lower().endswith((".py", ".txt", ".md", ".json", ".toml", ".cfg", ".yaml", ".yml")):
+            continue
+        if used + size > limit:
+            break
+        out.append(f"--- {path} ---\n{ws.read(path)}")
+        used += size
+    return "\n\n".join(out)
+
+
+WANTS_IMAGE = re.compile(r"\b(show|see|view|display|plot|graph|chart|picture|image)\b", re.I)
+
+
 def describe_action(step: Dict[str, Any]) -> str:
     a = step.get("action")
     if a == "write_file":
@@ -136,6 +168,10 @@ def describe_action(step: Dict[str, Any]) -> str:
     if a == "read_file":
         return f"reading {step.get('path')}"
     return str(a)
+
+
+RUN_WORDS = re.compile(r"\b(re-?run|run|execute|again|retry|redo|plot|graph|chart|show|test|install|venv|pip|"
+                       r"output|result|results|generate|make|build|train|simulate|benchmark)\b", re.I)
 
 
 def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
@@ -156,11 +192,16 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             problems.append(f"Couldn't copy {f.path} into the project folder: {e}")
     before = ws.files()          # after copying attachments in: only what the work makes or changes comes back
     system = SYSTEM.format(voice=r.persona.voice(), today=r._today(), mode_prompt=r._mode_prompt())
-    recent = "\n".join(f"{m.get('role')}: {str(m.get('content', ''))[:500]}" for m in (history or [])[-4:])
-    task = (f"Task: {original}\n\n"
-            + (f"Earlier in this chat:\n{recent}\n\n" if recent else "")
-            + (f"Attached files (now in the folder): {', '.join(put)}\n\n" if put else "")
-            + f"Files in the project folder:\n{ws.listing()}")
+    recent = earlier_messages(history)
+    code = current_code(ws)
+    task = ((f"Earlier in this chat (for context only; results there are from older runs and may be out of "
+             f"date):\n{recent}\n\n" if recent else "")
+            + f"Files in the project folder now:\n{ws.listing()}\n\n"
+            + (f"Their current contents:\n{code}\n\n" if code else "")
+            + (f"Just attached (now in the folder): {', '.join(put)}\n\n" if put else "")
+            + f"THE USER'S NEW REQUEST, which is what to do now:\n{original}\n\n"
+            "Make the changes it asks for, run the code, and base your answer only on the output of the runs you "
+            "do now.")
     messages: List[Dict[str, Any]] = [{"role": "system", "content": system}, {"role": "user", "content": task}]
     model = c.model_for("writer")
     steps = STEPS.get(c.effort, 18)
@@ -171,6 +212,8 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
     if opts:
         opts["max_tokens"] = 4096
     bad_json = 0
+    stale: List[str] = []           # scripts changed since they last ran
+    pushed_back = 0
     for i in range(steps):
         resp = r.llm.chat(model, _clip_history(messages, budget), temperature=0.2, schema=ACTION_SCHEMA,
                           think=False, **opts)
@@ -189,6 +232,19 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
         action = step["action"]
         r.trace.log("code", describe_action(step))
         if action == "finish":
+            ran_ok = any(x.ok and not x.refused and x.command.split()[:1] in (["python"], ["py"], ["python3"], ["pytest"])
+                         for x in ws.log)
+            why = ""
+            if stale:
+                why = (f"You changed {', '.join(sorted(set(stale)))} but haven't run it since. Run it now, then "
+                       "finish using that output.")
+            elif not ran_ok and RUN_WORDS.search(original):
+                why = "You haven't run anything for this request yet. Run the code, then finish using its output."
+            if why and pushed_back < 2:
+                pushed_back += 1
+                r.trace.log("code", "not finished yet: " + why.split(".")[0].lower())
+                messages.append({"role": "user", "content": why})
+                continue
             answer = str(step.get("answer") or "").strip()
             break
         if action == "write_file":
@@ -196,6 +252,8 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             content, notes = clean_content(path, str(step.get("content") or ""))
             try:
                 result = ws.write(path, content)
+                if path.lower().endswith(".py"):
+                    stale.append(path)
                 for n in notes:
                     result += f"\nNote: {n}."
                     r.trace.log("code", n)
@@ -213,6 +271,8 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             command = str(step.get("command") or "").strip()
             run = ws.run(command)
             result = run.summary()
+            if run.ok and not run.refused and command.split()[:1] in (["python"], ["py"], ["python3"], ["pytest"]):
+                stale.clear()
             r.trace.log("code", ("not run: " + run.refused) if run.refused else
                         (f"exit {run.code} in {run.seconds:.1f}s" if run.code is not None else "timed out"))
             if "SyntaxError" in run.output:
@@ -241,7 +301,13 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
         got = parse_json(resp.content or "")
         answer = str(got.get("answer") or "").strip() if isinstance(got, dict) else ""
         answer = answer or "I ran out of steps before finishing. The files so far are attached."
-    return answer, collect(ws, before, problems), problems, list(ws.log)
+    out = collect(ws, before, problems)
+    if WANTS_IMAGE.search(original) and not any(f.path.lower().endswith((".png", ".jpg", ".jpeg")) for f in out):
+        # "show me the plot": nothing new was drawn, so show the latest pictures already in the folder
+        pics = sorted(((p, st) for p, st in ws.files().items() if p.lower().endswith((".png", ".jpg", ".jpeg"))),
+                      key=lambda kv: -kv[1][1])[:3]
+        out = [OutputFile(p, data=(ws.root / p).read_bytes()) for p, _ in pics] + out
+    return answer, out, problems, list(ws.log)
 
 
 def collect(ws: Workspace, before: Dict[str, Tuple[int, float]], problems: List[str]) -> List[OutputFile]:
@@ -266,6 +332,18 @@ def collect(ws: Workspace, before: Dict[str, Tuple[int, float]], problems: List[
     return out
 
 
+def last_output_md(runs: List[RunResult], lines: int = 15) -> str:
+    """The tail of the last program run, so the answer shows what really came out."""
+    for x in reversed(runs):
+        if x.refused or x.command.split()[:1] not in (["python"], ["py"], ["python3"], ["pytest"]):
+            continue
+        tail = "\n".join(x.output.splitlines()[-lines:]).strip()
+        if tail:
+            return f"\n\n**Output of the last run** (`{x.command[:80]}`)\n```\n{tail[:2500]}\n```"
+        return ""
+    return ""
+
+
 def commands_md(runs: List[RunResult]) -> str:
     if not runs:
         return ""
@@ -281,4 +359,4 @@ def commands_md(runs: List[RunResult]) -> str:
     return "\n\n**Commands I ran**\n" + "\n".join(lines) + more
 
 
-__all__ = ["run_task", "commands_md", "collect", "ACTION_SCHEMA"]
+__all__ = ["run_task", "commands_md", "last_output_md", "earlier_messages", "current_code", "collect", "ACTION_SCHEMA"]

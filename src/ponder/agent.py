@@ -13,6 +13,7 @@ import datetime as _dt
 import json
 import re
 import urllib.parse
+from pathlib import Path
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -1208,7 +1209,7 @@ class Researcher:
                     and re.search(r"\b(existing|online|internet|thingiverse|printables|download|ready[- ]made|"
                                   r"someone|already)\b", low))
 
-    _RUN = re.compile(r"\b(run|runs|running|execute|exec|plot|plots|graph|graphs|chart|charts|visuali[sz]e\w*|"
+    _RUN = re.compile(r"\b(re-?run|re-?runs|run|runs|running|execute|exec|again|retry|redo|plot|plots|graph|graphs|chart|charts|visuali[sz]e\w*|"
                       r"venv|virtual ?env\w*|pip|install|pytest|test (it|this|them|that)|try it|benchmark|profile|"
                       r"simulate|simulation|output|generate (an? |some )?(stl|csv|png|image|plot|data|file))\b", re.I)
     _CODEY = re.compile(r"\b(python|code|script|scripts|program|\.py|venv|pip|plot|graph|chart|matplotlib|"
@@ -1218,20 +1219,33 @@ class Researcher:
         """Should this message run code? Coding mode: when it asks to run, plot, install, test...
         Other modes: only when it's clearly about code as well."""
         from .runner import enabled
-        if not enabled() or not self._RUN.search(text):
+        if not enabled():
             return False
-        if self.mode is not None and self.mode.id == "code":
-            return True
-        return bool(self._CODEY.search(text))
+        coding = self.mode is not None and self.mode.id == "code"
+        if coding and self._has_project():
+            return True          # a follow-up in a chat that already has code: keep working in its folder
+        if not self._RUN.search(text):
+            return False
+        return coding or bool(self._CODEY.search(text))
+
+    def _has_project(self) -> bool:
+        from .runner import SKIP_DIRS
+        ws = self.workspace
+        if not ws:
+            return False
+        try:
+            return any(p.name not in SKIP_DIRS for p in Path(ws).iterdir())
+        except OSError:
+            return False
 
     def run_code(self, original: str, start: float, history: Optional[List[Message]] = None) -> Result:
-        from .coder import commands_md, run_task
+        from .coder import commands_md, last_output_md, run_task
         from .runner import Workspace, workspaces_root
         root = self.workspace or workspaces_root() / ("run-" + _dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
         ws = Workspace(root)
         self.trace.log("code", f"working in {ws.root}")
         answer, out, problems, runs = run_task(self, original, ws, start, history)
-        answer = answer + commands_md(runs) + f"\n\nThe project folder on your PC: `{ws.root}`"
+        answer = answer + last_output_md(runs) + commands_md(runs) + f"\n\nThe project folder on your PC: `{ws.root}`"
         elapsed = time.monotonic() - start
         self.trace.log("done", f"{len(runs)} command(s), {len(out)} file(s) back, in {elapsed:.0f}s")
         return Result(original, answer, "code", [], 0, [], [], {}, self.trace, self.config.effort, elapsed, out,

@@ -174,3 +174,71 @@ def test_syntax_errors_are_reported_on_write_and_in_the_summary(tmp_path):
     w.write("bad.py", "x = (\n")
     w.run("python bad.py")
     assert "exit 1 (SyntaxError" in commands_md(w.log)
+
+
+class LazyLLM(CoderLLM):
+    """Follow-up: edits the script, then tries to finish without running it (copying old results)."""
+
+    def chat(self, model, messages, *, temperature=0.7, schema=None, think=None, **kw):
+        if "Reply with ONE JSON object per turn" not in messages[0]["content"]:
+            return super().chat(model, messages, temperature=temperature, schema=schema, think=think)
+        self.steps.append(messages[-1]["content"])
+        acts = [m for m in messages if m["role"] == "assistant"]
+        if not acts:
+            return ChatResponse(json.dumps({"action": "write_file", "path": "plot.py",
+                                            "content": PLOT.replace("50)", "500)")}))
+        last = messages[-1]["content"]
+        if "haven't run it since" in last:
+            return ChatResponse(json.dumps({"action": "run", "command": "python plot.py"}))
+        return ChatResponse(json.dumps({"action": "finish", "answer": "Done: peak 1.0 with 500 points."}))
+
+
+def test_follow_up_sees_current_code_not_old_answers_and_must_run(tmp_path):
+    ws = tmp_path / "ws"
+    Assistant(Config(), llm=CoderLLM(), search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "plot sin(x)", mode="code", workspace=ws)
+    history = [{"role": "user", "content": "plot sin(x)"},
+               {"role": "assistant", "content": "I plotted sin(x): the peak is 1.0.\n\n**Commands I ran**\n"
+                "- `python plot.py`: ok\n\nThe project folder on your PC: `C:/x`"}]
+    llm = LazyLLM()
+    res = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "use 500 points and rerun", history=history, mode="code", workspace=ws)
+    first = llm.steps[0]
+    assert "--- plot.py ---" in first and "np.linspace(0, 6.28, 50)" in first        # it sees the code as it is
+    assert "Commands I ran" not in first and "project folder on your PC" not in first
+    assert first.rstrip().endswith("only on the output of the runs you do now.") and "use 500 points" in first
+    assert any("haven't run it since" in s for s in llm.steps)                       # pushed back once
+    assert "`python plot.py`: ok" in res.answer and "**Output of the last run**" in res.answer
+    assert "peak 1.0" in res.answer.split("**Output of the last run**")[1]
+    assert [f.path for f in res.files][:1] == ["sine.png"]
+
+
+def test_show_me_the_plot_returns_the_latest_picture(tmp_path):
+    ws = tmp_path / "ws"
+    Assistant(Config(), llm=CoderLLM(), search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "plot sin(x)", mode="code", workspace=ws)
+
+    class Shower(CoderLLM):
+        def chat(self, model, messages, **kw):
+            if "Reply with ONE JSON object per turn" not in messages[0]["content"]:
+                return super().chat(model, messages, **kw)
+            return ChatResponse(json.dumps({"action": "read_file", "path": "plot.py"} if len(messages) < 3 else
+                                           {"action": "finish", "answer": "Here it is."}))
+    res = Assistant(Config(), llm=Shower(), search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "show me the plot", mode="code", workspace=ws)
+    assert [f.path for f in res.files] == ["sine.png"]
+
+
+def test_coding_follow_ups_stay_in_the_project(tmp_path):
+    from ponder.agent import Researcher
+    from ponder.modes import load_modes
+    ws = tmp_path / "ws"
+    code = load_modes().get("code")
+    r = Researcher(Config(), llm=FakeLLM(), search=FakeSearch(), fetcher=FakeFetcher(), mode=code, workspace=ws)
+    assert not r._wants_run("explain list comprehensions")          # nothing in the folder yet
+    assert r._wants_run("have a larger genotype and rerun")
+    ws.mkdir()
+    (ws / ".venv").mkdir()
+    assert not r._wants_run("explain list comprehensions")          # a venv alone isn't a project
+    (ws / "knapsack_ga.py").write_text("print(1)")
+    assert r._wants_run("Have a larger genotype")                   # the folder has code: keep working there
