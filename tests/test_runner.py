@@ -403,3 +403,68 @@ def test_python_versions_from_the_windows_launcher(monkeypatch):
         R._VERSIONS = None
     assert v["3.11"] == "C:\\Program Files\\Python311\\python.exe" and v["3.9"].endswith("Python39\\python.exe")
     assert "3.12" in v
+
+
+class StubbornLLM(CoderLLM):
+    """Keeps running a broken example, like a small model does, until it's refused."""
+
+    def chat(self, model, messages, *, temperature=0.7, schema=None, think=None, **kw):
+        if "Reply with ONE JSON object per turn" not in messages[0]["content"]:
+            return super().chat(model, messages, temperature=temperature, schema=schema, think=think)
+        last = messages[-1]["content"]
+        self.steps.append(last)
+        if "NOT RUN:" in last:
+            return ChatResponse(json.dumps({"action": "read_file", "path": "repo/example.py"}))
+        if last.startswith("Result:\nimport sys"):
+            return ChatResponse(json.dumps({"action": "finish", "answer": "The example is broken: it exits 3."}))
+        return ChatResponse(json.dumps({"action": "run", "command": "python repo/example.py"}))
+
+
+def test_a_failing_command_is_not_rerun_until_something_changes(tmp_path):
+    ws = Workspace(tmp_path / "ws")
+    ws.write("repo/example.py", "import sys\nsys.exit(3)\n")
+    llm = StubbornLLM()
+    res = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "explain why the example fails", mode="code", workspace=tmp_path / "ws")
+    runs = [s for s in llm.steps if s.startswith("Result:\n$ python repo/example.py")]
+    assert len(runs) == 2                                    # then it's refused
+    refused = next(s for s in llm.steps if "NOT RUN:" in s)
+    assert "explain why the example fails" in refused          # the request is put back in view
+    assert res.answer.startswith("The example is broken")
+
+
+def test_timeouts_explain_windows_and_endless_loops(tmp_path):
+    from ponder.coder import error_hint
+    w = Workspace(tmp_path / "ws", run_timeout=1.0)
+    w.write("demo.py", "import time\nwhile True:\n    time.sleep(0.1)\n")
+    r = w.run("python demo.py")
+    assert r.code is None
+    hint = error_hint(r, w)
+    assert "while True:" in hint and "Write your own script" in hint
+    w.write("train.py", "import time\ntime.sleep(5)\n")
+    r = w.run("python train.py")
+    assert "bigger \"timeout\"" in error_hint(r, w)
+    r = w.run("python train.py", timeout=20)                 # a longer limit for this one run
+    assert r.ok and w.run_timeout == 1.0
+
+
+def test_downloads_come_with_an_overview_and_code_can_be_searched(tmp_path, monkeypatch):
+    import io
+    import zipfile
+    import ponder.models_online as MO
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("OpenEduBot-main/README.md", "# OpenEduBot\nA two-wheeled robot.")
+        z.writestr("OpenEduBot-main/main/Mujoco_Simulation/robot.xml",
+                   "<mujoco><actuator><motor name='left' joint='l'/><motor name='right' joint='r'/></actuator></mujoco>")
+        z.writestr("OpenEduBot-main/main/Mujoco_Simulation/example.py",
+                   "import mujoco.viewer\nwith mujoco.viewer.launch_passive(m, d) as v:\n    while True:\n        pass\n")
+    monkeypatch.setattr(MO, "_get", lambda url, *a, **k: buf.getvalue())
+    w = Workspace(tmp_path / "ws")
+    msg = w.download("https://github.com/shepai/OpenEduBot")
+    assert "A two-wheeled robot." in msg and "Model and mesh files: main/Mujoco_Simulation/robot.xml" in msg
+    assert "example.py  (opens a viewer window, loops forever: won't finish here)" in msg
+    assert "Mujoco_Simulation/" in msg
+    found = w.grep("motor", "OpenEduBot")
+    assert found.count("robot.xml:1:") == 1
+    assert "robot.xml" in w.tree("OpenEduBot/main")

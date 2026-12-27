@@ -241,6 +241,14 @@ problem (or `pip install`s the missing package) and runs it again, up to 10–40
 effort. Plots and pictures it saves show in the chat, STLs in the 3D viewer, and every new or changed
 file is in the download zip.
 
+- **Other people's code:** after downloading a repo SHEP gets an overview of it: its layout, the
+  start of its README, model files (.xml, .urdf, meshes), dependency files, and which scripts would
+  never finish here (they open a viewer window, call `plt.show()`, wait for input or loop forever).
+  It's told to read and search the code (`list_files`, `search_code`) before running anything, to
+  write its own scripts rather than run a repo's examples unless you ask, and never to edit the
+  repo's files. A command that has failed twice is refused until a file changes, and a timeout comes
+  with the reason (e.g. "example.py uses mujoco.viewer"). Long jobs such as training can ask for a
+  longer limit than the usual 3 minutes (up to 30).
 - **Checking its work:** scripts must print their key numbers (the model can't see plots). Before
   answering, SHEP shows the model the request, the last output and, if it drew a plot, a description
   of the plot from the vision model, and asks it to check every part of the request was done and the

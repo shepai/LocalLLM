@@ -20,7 +20,8 @@ if TYPE_CHECKING:
 STEPS = {"low": 10, "medium": 18, "high": 28, "extra": 40}
 MAX_OUT_FILES, MAX_OUT_FILE, MAX_OUT_TOTAL = 40, 50_000_000, 200_000_000
 
-ACTIONS = ["write_file", "run", "read_file", "list_files", "download", "search_web", "read_url", "finish"]
+ACTIONS = ["write_file", "run", "read_file", "list_files", "search_code", "download", "search_web", "read_url",
+           "finish"]
 ACTION_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -32,6 +33,7 @@ ACTION_SCHEMA: Dict[str, Any] = {
         "answer": {"type": "string"},
         "url": {"type": "string"},
         "query": {"type": "string"},
+        "timeout": {"type": "integer"},
     },
     "required": ["action"],
 }
@@ -42,8 +44,10 @@ You work in a project folder on the user's PC, and you can write files there and
 Reply with ONE JSON object per turn, choosing one action:
   {{"thought": "short plan", "action": "write_file", "path": "plot.py", "content": "<the whole file>"}}
   {{"thought": "...", "action": "run", "command": "python plot.py"}}
+      (add "timeout": 900 for a long job such as training; the default stop is 180 seconds)
   {{"thought": "...", "action": "read_file", "path": "data.csv"}}
-  {{"thought": "...", "action": "list_files"}}
+  {{"thought": "...", "action": "list_files", "path": "repo/sim"}}   (a folder's files; no path = everything)
+  {{"thought": "...", "action": "search_code", "query": "actuator", "path": "repo"}}   (lines that contain it)
   {{"thought": "...", "action": "download", "url": "https://github.com/owner/repo", "path": "repo"}}
       (a GitHub repo comes as its files in that folder; a .zip is unpacked; anything else is saved)
   {{"thought": "...", "action": "search_web", "query": "tensorflow supported python versions"}}
@@ -66,6 +70,25 @@ Environments:
   python -m venv tf-py311 --python 3.11, and install there.
 - Dependency conflicts: start a fresh venv for the project instead of forcing versions back and forth.
 - A repo with requirements.txt or pyproject.toml: download it, read its README, install what it needs.
+
+Working with someone else's code (a downloaded repo, attached files):
+- READ before you run. Look at the overview you get after downloading, read the README and the files
+  that matter (the model XML, the main classes), and use search_code to find things (e.g. "actuator",
+  "def step"). Understand what's there, then write your own script that uses it.
+- Don't run a repo's example or demo scripts unless the user asks you to. Many open a viewer window
+  or loop forever, so here they never finish. Never edit a repo's files unless asked: put your code
+  in your own files next to it.
+- Follow the user's instructions about what to run and what not to. If they say don't run something,
+  don't.
+
+Things that never finish here (there's no screen and no keyboard): mujoco.viewer / launch_passive,
+plt.show(), cv2.imshow, pygame windows, input(), `while True` loops, gym render_mode="human".
+Run a fixed number of steps and save results to files instead. MuJoCo: load with
+mujoco.MjModel.from_xml_path("..."), make mujoco.MjData(model), set data.ctrl[i] for the actuators
+(model.nu of them, names via mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, i)), call
+mujoco.mj_step(model, data) N times, record data.qpos / data.xpos; for pictures or a video use
+mujoco.Renderer(model, 480, 640) with renderer.update_scene(data) and renderer.render(), saving frames
+with imageio or PIL.
 
 How to work:
 - Write a script with write_file, then run it. Keep scripts complete: write the whole file each time.
@@ -231,11 +254,47 @@ def check_prompt(r: "Researcher", ws: Workspace, before: Dict[str, Tuple[int, fl
             "finish, and quote the real numbers from the output in your answer.")
 
 
+def _int(v: Any) -> Optional[int]:
+    try:
+        return int(v) if v not in (None, "", 0) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def reminder(original: str) -> str:
+    return f"\n\n(The user's request, word for word: {original[:1500]})"
+
+
+def source_signature(ws: Workspace) -> str:
+    """Sizes and times of the folder's code and model files: changes when any of them is edited."""
+    items = sorted((p, st) for p, st in ws.files().items()
+                   if p.lower().endswith((".py", ".xml", ".urdf", ".json", ".yaml", ".yml", ".toml", ".cfg", ".txt")))
+    return str(hash(tuple(items)))
+
+
+GUI = re.compile(r"mujoco\.viewer|launch_passive|viewer\.launch|plt\.show\(|cv2\.imshow|pygame\.display|"
+                 r"\binput\(|render_mode\s*=\s*['\"]human|while\s+True\s*:", re.I)
+
+
 def error_hint(run: RunResult, ws: Workspace) -> str:
     """A nudge for errors small models go round in circles on."""
     if run.ok or run.refused:
         return ""
     out = run.output
+    if run.code is None and "stopped after" in out:
+        script = next((w for w in run.command.split() if w.endswith(".py")), "")
+        found: List[str] = []
+        if script:
+            try:
+                found = sorted({m.group(0).strip() for m in GUI.finditer(ws.read(script, 200_000))})
+            except ValueError:
+                found = []
+        if found:
+            return (f"{script} uses {', '.join(found)}, which waits for a screen or keyboard (or loops forever), so "
+                    "it never finishes here. Don't run it again. Write your own script that runs a fixed number "
+                    "of steps without a window and saves its results (numbers, pictures) to files.")
+        return ("it ran out of time. If it's meant to run for long (training), rerun with a bigger \"timeout\". "
+                "Otherwise it's probably stuck in a loop or waiting for a window: read the code before trying again.")
     import sys as _sys
     active = ws.venvs().get(ws.active)
     ver = ws.venv_version(active) if active else f"{_sys.version_info[0]}.{_sys.version_info[1]}"
@@ -310,7 +369,7 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
     model = c.model_for("writer")
     steps = STEPS.get(c.effort, 18)
     answer = ""
-    seen: Dict[str, int] = {}
+    failed: Dict[str, Tuple[str, int]] = {}     # command -> (files when it last failed, failures in a row)
     budget = max(12_000, int(getattr(c, "num_ctx", 8192) * 2.6))
     opts = r._llm_options()
     if opts:
@@ -380,7 +439,16 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             except ValueError as e:
                 result = f"Couldn't read: {e}"
         elif action == "list_files":
-            result = ws.listing()
+            folder = str(step.get("path") or "").strip()
+            try:
+                result = ws.tree(folder, depth=6, limit=200) if folder.strip(" ./") else ws.listing(150)
+            except ValueError as e:
+                result = f"Couldn't list {folder}: {e}"
+        elif action == "search_code":
+            try:
+                result = ws.grep(str(step.get("query") or ""), str(step.get("path") or ""))
+            except ValueError as e:
+                result = f"Couldn't search: {e}"
         elif action == "download":
             url = str(step.get("url") or "").strip()
             try:
@@ -405,7 +473,17 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
                 result = f"Couldn't read {url}: {e}"
         else:
             command = str(step.get("command") or "").strip()
-            run = ws.run(command)
+            key = " ".join(command.split())
+            sig = source_signature(ws)
+            if key in failed and failed[key][1] >= 2 and failed[key][0] == sig:
+                # the same failing command, and nothing has changed since: don't burn another run on it
+                result = (f"NOT RUN: `{key}` has already failed {failed[key][1]} times and no file has changed "
+                          "since. Running it again will fail the same way. Read the code to find out why, write "
+                          "or fix a script, or try something different." + reminder(original))
+                r.trace.log("code", f"not running {key} again: it failed the same way before")
+                messages.append({"role": "user", "content": "Result:\n" + result})
+                continue
+            run = ws.run(command, timeout=_int(step.get("timeout")))
             result = run.summary()
             if run.ok and not run.refused and command.split()[:1] in (["python"], ["py"], ["python3"], ["pytest"]):
                 stale.clear()
@@ -423,14 +501,18 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             hint = error_hint(run, ws)
             if hint:
                 result += "\n\nHint: " + hint
-            key = " ".join(command.split())
-            seen[key] = seen.get(key, 0) + 1
-            if seen[key] >= 3 and not run.ok:
-                result += (f"\n\nYou've tried `{key}` {seen[key]} times. Don't run it again: change approach "
-                           "(another Python version in a new venv, other package versions, or a different "
-                           "library), or finish and explain what's blocking.")
+            if run.ok or run.refused:
+                failed.pop(key, None)
+            else:
+                count = failed[key][1] + 1 if key in failed and failed[key][0] == sig else 1
+                failed[key] = (source_signature(ws), count)
+                if count >= 2:
+                    result += (f"\n\nThat's {count} failures of `{key}` in a row. It won't be run again until a "
+                               "file changes." + reminder(original))
         left = steps - i - 1
         note = f"\n\n({left} step{'s' if left != 1 else ''} left.)" if left <= 3 else ""
+        if i and i % 6 == 0:
+            note += reminder(original)              # long runs: keep the request in view
         messages.append({"role": "user", "content": "Result:\n" + trim(result, 8000) + note})
     if not answer:
         r.trace.log("code", "out of steps: writing up where it got to")

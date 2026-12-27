@@ -132,6 +132,97 @@ class Workspace:
                 out[p.relative_to(self.root).as_posix()] = (st.st_size, st.st_mtime)
         return out
 
+    def tree(self, rel: str = "", depth: int = 3, limit: int = 150) -> str:
+        """The files under a folder, indented under their folders, with sizes (venvs and caches left out).
+        Deeper than `depth`, a folder shows how many files it holds."""
+        base = self.path(rel) if rel.strip(" ./") else self.root
+        if not base.is_dir():
+            return f"{rel}: no such folder"
+        lines: List[str] = []
+        shown_dirs: set = set()
+        deep: Dict[str, int] = {}
+        for path, (size, _) in sorted(self.files().items()):
+            p = self.root / path
+            if base != self.root and base not in p.parents:
+                continue
+            parts = p.relative_to(base).parts
+            for k in range(1, min(len(parts), depth + 1)):
+                d = "/".join(parts[:k])
+                if d not in shown_dirs:
+                    shown_dirs.add(d)
+                    lines.append("  " * (k - 1) + parts[k - 1] + "/")
+            if len(parts) > depth:
+                d = "/".join(parts[:depth])
+                deep[d] = deep.get(d, 0) + 1
+                continue
+            lines.append("  " * (len(parts) - 1) + f"{parts[-1]} ({size:,} bytes)")
+        for d, n in deep.items():
+            at = next((i for i, ln in enumerate(lines) if ln.strip() == d.rsplit("/", 1)[-1] + "/"
+                       and ln.startswith("  " * (d.count("/")))), None)
+            if at is not None:
+                lines[at] += f"  ({n} more file{'s' if n > 1 else ''} inside: list this folder to see them)"
+        if len(lines) > limit:
+            lines = lines[:limit] + [f"... and {len(lines) - limit} more lines (list a sub-folder to see them)"]
+        return "\n".join(lines) or "(empty)"
+
+    def grep(self, query: str, rel: str = "", limit: int = 60) -> str:
+        """Lines containing `query` (case-insensitive) in the folder's text files, as path:line: text."""
+        q = query.strip().lower()
+        if not q:
+            return "give some text to search for"
+        base = self.path(rel) if rel.strip(" ./") else self.root
+        hits: List[str] = []
+        for path, (size, _) in sorted(self.files().items()):
+            p = self.root / path
+            if (base != self.root and base not in p.parents) or size > 2_000_000:
+                continue
+            try:
+                raw = p.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:4096]:
+                continue
+            for n, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
+                if q in line.lower():
+                    hits.append(f"{path}:{n}: {line.strip()[:200]}")
+                    if len(hits) >= limit:
+                        return "\n".join(hits) + f"\n... (stopped at {limit} matches: search a sub-folder)"
+        return "\n".join(hits) or f"no lines contain {query!r}"
+
+    def overview(self, rel: str) -> str:
+        """What a downloaded project holds: its layout, README, model files and runnable scripts."""
+        base = self.path(rel)
+        files = [p for p in self.files() if (self.root / p) == base or base in (self.root / p).parents]
+        rels = [Path(p).relative_to(base.relative_to(self.root)).as_posix() for p in files]
+        readme = next((p for p in sorted(rels, key=len) if Path(p).name.lower().startswith("readme")), "")
+        models = [p for p in rels if p.lower().endswith((".xml", ".urdf", ".mjcf", ".sdf", ".usd", ".stl", ".obj"))]
+        scripts = [p for p in rels if p.endswith(".py")]
+        mains = []
+        for p in scripts[:200]:
+            try:
+                txt = (base / p).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if "__main__" in txt or re.search(r"mujoco\.viewer|launch_passive|plt\.show|while True", txt):
+                flags = [f for f, pat in (("opens a viewer window", r"mujoco\.viewer|launch_passive|\.launch\("),
+                                          ("shows plots in a window", r"plt\.show"),
+                                          ("loops forever", r"while True"), ("asks for input", r"\binput\("))
+                         if re.search(pat, txt)]
+                mains.append(p + (f"  ({', '.join(flags)}: won't finish here)" if flags else ""))
+        deps = [p for p in rels if Path(p).name.lower() in ("requirements.txt", "pyproject.toml", "setup.py",
+                                                           "environment.yml", "setup.cfg")]
+        out = [f"Layout of {base.relative_to(self.root).as_posix()}/:", self.tree(rel, depth=3, limit=80)]
+        if readme:
+            text = (base / readme).read_text(encoding="utf-8", errors="replace")
+            out.append(f"\n{readme} (start):\n" + trim(text, 3000))
+        if models:
+            out.append("\nModel and mesh files: " + ", ".join(models[:30]))
+        if deps:
+            out.append("Dependency files: " + ", ".join(deps))
+        if mains:
+            out.append("Scripts that run something: " + "; ".join(mains[:15]))
+        return "\n".join(out)
+
     def listing(self, limit: int = 80) -> str:
         items = sorted(self.files().items())
         lines = [f"{path} ({size:,} bytes)" for path, (size, _) in items[:limit]]
@@ -273,7 +364,8 @@ class Workspace:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(z.read(m))
                     count += 1
-            return f"downloaded and unpacked {count} files into {dest.relative_to(self.root).as_posix()}/"
+            where = dest.relative_to(self.root).as_posix()
+            return f"downloaded and unpacked {count} files into {where}/\n\n" + self.overview(where)
         p = self.path(name)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data)
@@ -446,7 +538,15 @@ class Workspace:
             ("\nPython versions installed: " + ", ".join(vers) if vers else "") + \
             "\nOther versions can be fetched: python -m venv NAME --python 3.11"
 
-    def run(self, command: str) -> RunResult:
+    def run(self, command: str, timeout: Optional[float] = None) -> RunResult:
+        """Run one allowed command. `timeout` (seconds, up to 30 minutes) for a longer job such as training."""
+        if timeout:
+            saved = self.run_timeout
+            self.run_timeout = max(10.0, min(float(timeout), 1800.0))
+            try:
+                return self.run(command)
+            finally:
+                self.run_timeout = saved
         argv, kind, refused = self.parse(command)
         if argv is None:
             r = RunResult(command, False, None, "", 0.0, refused)
