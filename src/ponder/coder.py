@@ -7,6 +7,7 @@ chat, STLs in the 3D viewer, and everything is in the download zip.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -20,8 +21,8 @@ if TYPE_CHECKING:
 STEPS = {"low": 10, "medium": 18, "high": 28, "extra": 40}
 MAX_OUT_FILES, MAX_OUT_FILE, MAX_OUT_TOTAL = 40, 50_000_000, 200_000_000
 
-ACTIONS = ["write_file", "run", "read_file", "list_files", "search_code", "inspect", "download", "search_web",
-           "read_url", "finish"]
+ACTIONS = ["write_file", "edit_file", "append_file", "run", "read_file", "list_files", "search_code", "inspect",
+           "download", "search_web", "read_url", "finish"]
 ACTION_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -35,6 +36,8 @@ ACTION_SCHEMA: Dict[str, Any] = {
         "query": {"type": "string"},
         "timeout": {"type": "integer"},
         "code": {"type": "string"},
+        "old": {"type": "string"},
+        "new": {"type": "string"},
         "expr": {"type": "string"},
     },
     "required": ["action"],
@@ -45,6 +48,10 @@ SYSTEM = """{voice}
 You work in a project folder on the user's PC, and you can write files there and run commands.
 Reply with ONE JSON object per turn, choosing one action:
   {{"thought": "short plan", "action": "write_file", "path": "plot.py", "content": "<the whole file>"}}
+  {{"thought": "...", "action": "edit_file", "path": "plot.py", "old": "<exact lines now>", "new": "<replacement>"}}
+      (change part of a file: the best way to fix a bug, instead of rewriting the whole file)
+  {{"thought": "...", "action": "append_file", "path": "big.py", "content": "<more of the file>"}}
+      (long files: write_file the first part, then append_file the rest, so no reply gets cut off)
   {{"thought": "...", "action": "run", "command": "python plot.py"}}
       (add "timeout": 900 for a long job such as training; the default stop is 180 seconds)
   {{"thought": "...", "action": "read_file", "path": "data.csv"}}
@@ -116,8 +123,12 @@ How to work:
   values you need, find the cause, then answer with that evidence. If it's a bug, fix it and rerun.
 - 3D models: write STL files (numpy-stl, trimesh, or plain binary STL from numpy). They're shown in a
   3D viewer automatically.
-- If a command fails, read the error, fix the cause (change the file, or pip install the missing
-  package) and run again. Don't repeat a failing command unchanged.
+- If a command fails, debug it properly: read the whole traceback, find the line it points at (read
+  the file), work out the cause, fix just that (edit_file), and run again. Don't repeat a failing
+  command unchanged, and don't rewrite everything hoping it goes away.
+- Errors from a library you don't know well (a schema error, an unknown attribute or argument): look
+  it up. search_web the exact error with the library's name, read_url its documentation, then fix it
+  the documented way. Library versions change, so check rather than trust memory.
 - Check the output really answers the task (numbers look sensible, the file exists).
 - Finish as soon as the task is done: say what you did, the key results (numbers, what the plot
   shows), and the files' names. Don't paste whole files into the answer; they're attached.
@@ -375,6 +386,118 @@ def error_hint(run: RunResult, ws: Workspace) -> str:
     return ""
 
 
+ERROR_LINE = re.compile(r"^\s*(?:[\w.]+\.)?(\w*(?:Error|Exception|Exit|Interrupt))\b:?\s*(.*)$")
+
+
+def key_error(output: str) -> str:
+    """The line that says what went wrong: the last 'SomethingError: ...' line (with the line after it
+    when the message continues, as MuJoCo's XML errors do), else the last line."""
+    lines = [ln.rstrip() for ln in output.splitlines()]
+    for k in range(len(lines) - 1, -1, -1):
+        m = ERROR_LINE.match(lines[k])
+        if m and not lines[k].lstrip().startswith(("File ", "During handling")):
+            text = lines[k].strip()
+            if k + 1 < len(lines) and lines[k + 1].strip() and not ERROR_LINE.match(lines[k + 1]) \
+                    and not lines[k + 1].lstrip().startswith(("File ", "(stopped")):
+                text += " / " + lines[k + 1].strip()
+            return text[:240]
+    return next((ln.strip() for ln in reversed(lines) if ln.strip()), "")[:240]
+
+
+FRAME = re.compile(r'File "([^"]+)", line (\d+)')
+
+
+def where_it_failed(ws: Workspace, output: str) -> str:
+    """The code around the last traceback line that's in the project folder's own files."""
+    for path, line in reversed(FRAME.findall(output)):
+        p = Path(path)
+        try:
+            rel = p.resolve().relative_to(ws.root).as_posix() if p.is_absolute() else Path(path).as_posix()
+            text = ws.path(rel).read_text(encoding="utf-8", errors="replace").splitlines()
+        except (ValueError, OSError):
+            continue
+        n = int(line)
+        lo, hi = max(1, n - 4), min(len(text), n + 4)
+        shown = "\n".join(f"{'>' if k == n else ' '}{k:5d}| {text[k - 1]}" for k in range(lo, hi + 1))
+        return f"\n\nThe failing line ({rel}, line {n}):\n{shown}"
+    return ""
+
+
+def look_up_error(r: "Researcher", ws: Workspace, command: str, error: str) -> str:
+    """Search the web for an error that keeps happening, and bring back what the top pages say about
+    it, so the model can fix it the documented way instead of guessing again."""
+    script = next((w for w in command.split() if w.endswith(".py")), "")
+    libs: List[str] = []
+    if script:
+        try:
+            src = ws.read(script, 200_000)
+            libs = [m for m in re.findall(r"^\s*(?:import|from)\s+([a-zA-Z_]\w*)", src, re.M)
+                    if m not in STDLIB][:2]
+        except ValueError:
+            pass
+    message = re.sub(r"[A-Za-z]:[\\/][^\s'\"]+|/[\w./-]+", "", error).replace(" / ", " ")
+    query = " ".join(dict.fromkeys(libs[:1] + [message[:150]])).strip()
+    if not query:
+        return ""
+    r.trace.log("code", f"the same error twice: looking it up ({query[:80]})")
+    try:
+        hits = r.search.search(query, 5)
+    except Exception:
+        return ""
+    if not hits:
+        return ""
+    words = [w for w in re.findall(r"[A-Za-z_]{4,}", message) if w.lower() not in
+             ("error", "exception", "line", "element", "file", "valueerror", "with", "from", "that", "this")][:6]
+    parts = [f"\n\nThe same error came up twice, so I searched the web for: {query}"]
+    for h in hits[:4]:
+        parts.append(f"- {h.title} ({h.url}): {h.snippet[:240]}")
+    for h in hits[:2]:
+        try:
+            page = r.fetcher.fetch(h.url)
+        except Exception:
+            continue
+        text = page.text or ""
+        if not text:
+            continue
+        low = text.lower()
+        at = min((low.find(w.lower()) for w in words if low.find(w.lower()) >= 0), default=-1)
+        if at >= 0:
+            parts.append(f"From {h.url}:\n…{text[max(0, at - 500):at + 900].strip()}…")
+    parts.append("Use this to fix it the documented way (read_url a page for more).")
+    return "\n".join(parts)
+
+
+STDLIB = {"os", "sys", "re", "json", "math", "time", "random", "itertools", "functools", "collections",
+          "pathlib", "typing", "dataclasses", "subprocess", "argparse", "copy", "pickle", "csv", "logging"}
+
+
+def edit_in_file(ws: Workspace, path: str, old: str, new: str) -> str:
+    """Replace one exact piece of a file. If it isn't there, show the closest lines so the model can
+    copy them exactly next time."""
+    import difflib
+    p = ws.path(path)
+    if not p.exists():
+        return f"{path} doesn't exist: use write_file to make it."
+    text = p.read_text(encoding="utf-8", errors="replace")
+    if not old:
+        return "Give \"old\": the exact text to replace (copy it from read_file)."
+    n = text.count(old)
+    if n == 1:
+        p.write_text(text.replace(old, new, 1), encoding="utf-8", newline="\n")
+        return f"changed {path}: replaced {old.count(chr(10)) + 1} line(s) with {new.count(chr(10)) + 1}"
+    if n > 1:
+        return f"\"old\" appears {n} times in {path}: include more of the surrounding lines so it's unique."
+    lines = text.splitlines()
+    first = old.strip().splitlines()[0] if old.strip() else ""
+    near = difflib.get_close_matches(first, lines, n=1, cutoff=0.5)
+    if near:
+        k = lines.index(near[0])
+        ctx = "\n".join(f"{j + 1:5d}| {lines[j]}" for j in range(max(0, k - 2), min(len(lines), k + 6)))
+        return (f"\"old\" isn't in {path} exactly as written (check spaces and indentation). The closest "
+                f"lines are:\n{ctx}\nCopy the text exactly (without the line numbers) and try again.")
+    return f"\"old\" isn't in {path}. read_file it and copy the exact lines you want to change."
+
+
 def describe_action(step: Dict[str, Any]) -> str:
     a = step.get("action")
     if a == "write_file":
@@ -383,6 +506,14 @@ def describe_action(step: Dict[str, Any]) -> str:
         return f"$ {step.get('command')}"
     if a == "read_file":
         return f"reading {step.get('path')}"
+    if a == "edit_file":
+        return f"editing {step.get('path')}"
+    if a == "append_file":
+        return f"adding to {step.get('path')}"
+    if a == "inspect":
+        return f"inspecting {step.get('expr') or 'code'}"
+    if a == "search_code":
+        return f"searching the code for {step.get('query')}"
     if a == "download":
         return f"downloading {step.get('url')}"
     if a == "search_web":
@@ -439,7 +570,8 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
     answer = ""
     failed: Dict[str, Tuple[str, int]] = {}     # command -> (files when it last failed, failures in a row)
     downloaded: List[str] = []                  # folders/files fetched this message (not "files written")
-    errors: List[str] = []                      # the last line of each failed run, newest last
+    errors: List[str] = []                      # the key error of each failed run, newest last
+    looked_up: set = set()                      # errors already looked up on the web
     gave_up = 0
     opts = r._llm_options()
     if opts:
@@ -460,13 +592,21 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
         step = parse_json(text)
         if not isinstance(step, dict) or step.get("action") not in ACTIONS:
             bad_json += 1
-            r.trace.log("code", "the model's reply wasn't a valid action: asking again")
-            if bad_json >= 3:
+            cut = getattr(resp, "done_reason", "") == "length" or (
+                text.startswith("{") and len(text) > reply_tokens * 2.5)
+            r.trace.log("code", "the model's reply was cut off at the length limit" if cut else
+                        "the model's reply wasn't a valid action: asking again")
+            if bad_json >= 4:
                 problems.append("The model stopped giving valid actions.")
                 break
-            messages += [{"role": "assistant", "content": text[:2000]},
-                         {"role": "user", "content": "That wasn't one valid JSON action. Reply with one JSON object."}]
+            nudge = (f"Your reply was cut off at the length limit (about {reply_tokens * 3:,} characters), so the "
+                     "JSON was incomplete and nothing happened. Don't send a big file in one reply: change only "
+                     "the lines that need it with edit_file, or write_file the first part and append_file the "
+                     "rest." if cut else "That wasn't one valid JSON action. Reply with one JSON object.")
+            messages += [{"role": "assistant", "content": text[:1500] + (" …[cut off]" if cut else "")},
+                         {"role": "user", "content": nudge}]
             continue
+        bad_json = 0
         messages.append({"role": "assistant", "content": json.dumps(step)[:20_000]})
         action = step["action"]
         r.trace.log("code", describe_action(step))
@@ -516,6 +656,25 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
                 result += syntax_note(path, content)
             except (ValueError, OSError) as e:
                 result = f"Couldn't write: {e}"
+        elif action in ("edit_file", "append_file"):
+            path = str(step.get("path") or "")
+            try:
+                if action == "edit_file":
+                    result = edit_in_file(ws, path, str(step.get("old") or ""), str(step.get("new") or ""))
+                else:
+                    extra, _ = clean_content(path, str(step.get("content") or ""))
+                    p = ws.path(path)
+                    before_text = p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
+                    joined = before_text + ("" if not before_text or before_text.endswith("\n") else "\n") + extra
+                    result = ws.write(path, joined).replace("wrote", "appended to", 1)
+                if path.lower().endswith(".py"):
+                    stale.append(path)
+                    changed_since_check = True
+                    p = ws.path(path)
+                    if p.exists():
+                        result += syntax_note(path, p.read_text(encoding="utf-8", errors="replace"))
+            except (ValueError, OSError) as e:
+                result = f"Couldn't change {path}: {e}"
         elif action == "read_file":
             try:
                 result = ws.read(str(step.get("path") or ""))
@@ -590,10 +749,17 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             if hint:
                 result += "\n\nHint: " + hint
             if not run.ok and not run.refused:
-                last = next((ln.strip() for ln in reversed(run.output.splitlines()) if ln.strip()), "")
-                errors.append(re.sub(r"'[^']*'", "'…'", last)[:160])
+                last = key_error(run.output)
+                result += where_it_failed(ws, run.output)
+                if errors and errors[-1] == last and last not in looked_up:
+                    looked_up.add(last)                 # the same error twice: look it up for the model
+                    found = look_up_error(r, ws, command, last)
+                    if found:
+                        result += found
+                errors.append(last)
                 kind = errors[-1].split(":", 1)[0]
-                if len(errors) >= 3 and len({e.split(":", 1)[0] for e in errors[-3:]}) == 1 and kind:
+                if (len(errors) >= 3 and len({e.split(":", 1)[0] for e in errors[-3:]}) == 1 and kind
+                        and "AttributeError" in kind):
                     result += (f"\n\nThat's the third {kind} in a row. Stop guessing names: use the inspect action "
                                "to list what really exists on the object (e.g. what an actuator or sensor has), then "
                                "write the code from that.")
@@ -676,9 +842,9 @@ def commands_md(runs: List[RunResult]) -> str:
     for x in runs[-12:]:
         status = "not run" if x.refused else ("ok" if x.ok else ("timed out" if x.code is None else f"exit {x.code}"))
         if not x.ok and not x.refused:
-            last = next((ln.strip() for ln in reversed(x.output.splitlines()) if ln.strip()), "")
+            last = key_error(x.output)
             if last:
-                status += f" ({last[:100]})"
+                status += f" ({last[:110]})"
         lines.append(f"- `{x.command[:120]}`: {status}")
     more = f"\n- ... and {len(runs) - 12} earlier" if len(runs) > 12 else ""
     return "\n\n**Commands I ran**\n" + "\n".join(lines) + more

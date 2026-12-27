@@ -249,6 +249,13 @@ file is in the download zip.
   repo's files. A command that has failed twice is refused until a file changes, and a timeout comes
   with the reason (e.g. "example.py uses mujoco.viewer"). Long jobs such as training can ask for a
   longer limit than the usual 3 minutes (up to 30).
+- **Debugging:** a failed run comes back with the full traceback, the lines of your file it points at,
+  and the actual error line in the summary (e.g. "ValueError: XML Error: Schema violation:
+  unrecognized attribute 'type' / Element 'actuator', line 19"). If the same error happens twice,
+  SHEP searches the web for it (with the library's name) and adds what the top pages say, so the
+  model can fix it the documented way. Fixes go through `edit_file` (change just the broken lines)
+  instead of rewriting whole files, and long files are written in parts (`append_file`), so a reply
+  never gets cut off half way; if one is, the model is told why and how to avoid it.
 - **Not giving up early:** an answer that only says what to try next ("Next, I'll investigate…", "you
   may want to adjust…") is sent back while there are steps left, with the request shown again. Three
   errors of the same kind in a row (say AttributeError) tell it to stop guessing and use `inspect`,

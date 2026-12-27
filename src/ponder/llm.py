@@ -18,6 +18,7 @@ class LLMError(RuntimeError):
 class ChatResponse:
     content: str
     thinking: str = ""
+    done_reason: str = ""          # "length" when the reply hit the max_tokens limit (it's cut off)
 
 
 class LLM(Protocol):
@@ -185,7 +186,8 @@ class OllamaClient:
             else:
                 raise
         msg = data.get("message", {})
-        return ChatResponse(content=msg.get("content", ""), thinking=msg.get("thinking", "") or "")
+        return ChatResponse(content=msg.get("content", ""), thinking=msg.get("thinking", "") or "",
+                            done_reason=str(data.get("done_reason") or ""))
 
     CRASH = ("process has terminated", "CUDA error", "unexpectedly stopped", "out of memory", "cudaMalloc",
              "failed to allocate", "exit status 0xc0000409")
@@ -240,6 +242,7 @@ class OllamaClient:
         req = urllib.request.Request(self.base_url + "/api/chat", data=json.dumps(payload).encode(),
                                      method="POST", headers={"Content-Type": "application/json"})
         content, thinking = [], []
+        done_reason = ""
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 for line in resp:
@@ -256,6 +259,7 @@ class OllamaClient:
                         content.append(part["content"])
                         on_token(part["content"], "content")
                     if msg.get("done"):
+                        done_reason = str(msg.get("done_reason") or "")
                         break
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", "replace")
@@ -264,7 +268,7 @@ class OllamaClient:
             raise LLMError(
                 f"Can't reach Ollama at {self.base_url} ({e.reason}). Is `ollama serve` running?"
             ) from e
-        return {"message": {"content": "".join(content), "thinking": "".join(thinking)}}
+        return {"message": {"content": "".join(content), "thinking": "".join(thinking)}, "done_reason": done_reason}
 
     def model_sizes(self) -> Dict[str, int]:
         """Downloaded models and their size on disk in bytes (roughly their VRAM need)."""

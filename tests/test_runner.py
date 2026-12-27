@@ -548,3 +548,92 @@ def test_downloaded_repos_are_not_listed_as_written_files(tmp_path, monkeypatch)
     assert "plot.py" in paths and "sine.png" in paths
     assert not any(p.startswith("Bot/") or p.startswith(".shep") for p in paths)
     assert (tmp_path / "ws" / "Bot" / "sim" / "robot.xml").exists()
+
+
+MJ_ERR = '''Traceback (most recent call last):
+  File "{path}", line 3, in <module>
+    model = load()
+ValueError: XML Error: Schema violation: unrecognized attribute: 'type'
+Element 'actuator', line 19
+'''
+
+
+def test_key_error_and_the_failing_line(tmp_path):
+    from ponder.coder import key_error, where_it_failed
+    ws = Workspace(tmp_path / "ws")
+    ws.write("sim.py", "import mujoco\n\nmodel = load()\nprint(model)\n")
+    out = MJ_ERR.format(path=str(ws.root / "sim.py"))
+    assert key_error(out) == ("ValueError: XML Error: Schema violation: unrecognized attribute: 'type' / "
+                              "Element 'actuator', line 19")
+    assert key_error("Traceback...\nAttributeError: 'X' object has no attribute 'range'") \
+        == "AttributeError: 'X' object has no attribute 'range'"
+    shown = where_it_failed(ws, out)
+    assert "sim.py, line 3" in shown and ">    3| model = load()" in shown
+
+
+def test_edit_file_changes_one_piece_and_helps_when_it_misses(tmp_path):
+    from ponder.coder import edit_in_file
+    ws = Workspace(tmp_path / "ws")
+    ws.write("a.py", "def f():\n    return 1\n\nx = f()\n")
+    assert edit_in_file(ws, "a.py", "    return 1", "    return 2").startswith("changed a.py")
+    assert ws.read("a.py") == "def f():\n    return 2\n\nx = f()\n"
+    miss = edit_in_file(ws, "a.py", "\treturn 2", "\treturn 3")         # wrong indentation
+    assert "closest lines" in miss and "2|     return 2" in miss
+    assert "appears 2 times" in edit_in_file(ws, "a.py", "f()", "g()")
+
+
+class RepeatingErrorLLM(CoderLLM):
+    """Writes code that keeps failing the same way, then reads what the web lookup found."""
+
+    def __init__(self):
+        super().__init__()
+        self.lookup = ""
+
+    def chat(self, model, messages, *, temperature=0.7, schema=None, think=None, **kw):
+        if "Reply with ONE JSON object per turn" not in messages[0]["content"]:
+            return super().chat(model, messages, temperature=temperature, schema=schema, think=think)
+        last = messages[-1]["content"]
+        self.steps.append(last)
+        n = len([m for m in messages if m["role"] == "assistant"])
+        if "searched the web" in last:
+            self.lookup = last
+            return ChatResponse(json.dumps({"action": "edit_file", "path": "sim.py",
+                                            "old": "raise ValueError", "new": "print('fixed')  #"}))
+        if "changed sim.py" in last:
+            return ChatResponse(json.dumps({"action": "run", "command": "python sim.py"}))
+        if "fixed" in last:
+            return ChatResponse(json.dumps({"action": "finish", "answer": "Fixed it the documented way."}))
+        if n == 0:
+            return ChatResponse(json.dumps({"action": "write_file", "path": "sim.py", "content":
+                "import numpy\nraise ValueError(\"XML Error: Schema violation: unrecognized attribute: 'type'\")\n"}))
+        return ChatResponse(json.dumps({"action": "run", "command": "python sim.py"}))
+
+
+def test_an_error_that_repeats_is_looked_up_on_the_web(tmp_path):
+    llm = RepeatingErrorLLM()
+    res = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "run sim.py", mode="code", effort="low", workspace=tmp_path / "ws")
+    assert "searched the web for: numpy ValueError: XML Error: Schema violation" in llm.lookup
+    assert "The failing line (sim.py, line 2)" in llm.lookup
+    assert res.answer.startswith("Fixed it the documented way.")
+    assert "`python sim.py`: exit 1 (ValueError: XML Error" in res.answer
+
+
+class CutOffLLM(CoderLLM):
+    def chat(self, model, messages, *, temperature=0.7, schema=None, think=None, **kw):
+        if "Reply with ONE JSON object per turn" not in messages[0]["content"]:
+            return super().chat(model, messages, temperature=temperature, schema=schema, think=think)
+        last = messages[-1]["content"]
+        self.steps.append(last)
+        if "cut off at the length limit" in last:
+            return ChatResponse(json.dumps({"action": "finish", "answer": "OK, smaller pieces next time."}))
+        return ChatResponse('{"action": "write_file", "path": "big.py", "content": "x = 1\\n' + "y" * 500,
+                            done_reason="length")
+
+
+def test_a_cut_off_reply_is_explained(tmp_path):
+    llm = CutOffLLM()
+    res = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "run a big script", mode="code", effort="low", workspace=tmp_path / "ws")
+    assert any("edit_file" in s and "cut off" in s for s in llm.steps)
+    assert res.answer.startswith("OK, smaller pieces")
