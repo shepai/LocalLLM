@@ -261,7 +261,7 @@ def test_3mf_files_become_stls():
 
 
 def fake_printables(calls, stl_bytes):
-    def post(url, payload, timeout=0):
+    def post(url, payload, timeout=0, headers=None):
         assert url == "https://api.printables.com/graphql/"
         q, v = payload["query"], payload["variables"]
         calls.append((q.split("(")[0], v))
@@ -275,8 +275,6 @@ def fake_printables(calls, stl_bytes):
                                "stls": [{"id": "1", "name": "wheel.stl", "fileSize": 100},
                                         {"id": "2", "name": "body.stl", "fileSize": 5000},
                                         {"id": "3", "name": "huge.stl", "fileSize": 10**9}]}}}).encode()
-        if q.startswith("query ModelLicense"):
-            return json.dumps({"errors": [{"message": "Cannot query field license"}]}).encode()
         if q.startswith("mutation GetDownloadLink"):
             assert v["fileType"] == "stl" and v["source"] == "model_detail" and v["modelId"] == "11"
             return json.dumps({"data": {"getDownloadLink": {"ok": True, "output": {
@@ -287,13 +285,13 @@ def fake_printables(calls, stl_bytes):
 
 def test_printables_search_and_download_links():
     calls = []
-    hits = MO.Printables(fake_printables(calls, box_stl())).search("toyota hilux", 2)
+    hits = MO.Printables(fake_printables(calls, box_stl()), token="").search("toyota hilux", 2)
     assert len(hits) == 1
     h = hits[0]
     assert (h.title, h.author, h.page, h.source) == ("Toyota Hilux 1:24", "maker",
                                                      "https://www.printables.com/model/11-toyota-hilux", "printables")
     assert [n for n, _ in h.files] == ["body.stl", "wheel.stl"]       # biggest first, the 1 GB file skipped
-    assert h.license == ""                                             # licence lookup failing is fine
+    assert h.license == ""
     assert calls[0] == ("query SearchModels", {"query": "toyota hilux", "limit": 8})
     assert MO.Printables.model_id("https://www.printables.com/model/123456-hilux-body") == "123456"
     assert MO.Printables.model_id("https://www.printables.com/de/model/77") == "77"
@@ -323,7 +321,7 @@ def test_queries_drop_filler_and_get_shorter():
 def test_printables_retries_shorter_and_reports_why():
     seen = []
 
-    def post(url, payload, timeout=0):
+    def post(url, payload, timeout=0, headers=None):
         q, v = payload["query"], payload["variables"]
         if q.startswith("query SearchModels"):
             seen.append(v["query"])
@@ -336,7 +334,7 @@ def test_printables_retries_shorter_and_reports_why():
             return json.dumps({"errors": [{"message": "Variable fileType got invalid value"}],
                                "data": {"getDownloadLink": None}}).encode()
         return b'{"data": {"model": null}}'
-    p = MO.Printables(post)
+    p = MO.Printables(post, token="tok")
     assert p.search("portal 2 core", 2) == []
     assert seen == ["portal 2 core", "portal 2"]
     assert p.problems and "invalid value" in p.problems[0] and "Core" in p.problems[0]
@@ -378,3 +376,42 @@ def test_make_it_green_recolours_without_a_script():
     assert llm.py_writes == 0
     assert [f.path for f in res.files] == ["body_green.stl", "body_green.3mf", "body_iso.png", "body_front.png"]
     assert colour_of(res.files[0].data) == (40, 150, 60) and "coloured it green" in res.answer
+
+
+def blocked_printables(seen_headers):
+    def post(url, payload, timeout=0, headers=None):
+        q, v = payload["query"], payload["variables"]
+        if q.startswith("query SearchModels"):
+            return json.dumps({"data": {"result": {"items": [{"id": "1"}, {"id": "2"}]}}}).encode()
+        if q.startswith("query ModelFiles"):
+            return json.dumps({"data": {"model": {"id": v["id"], "name": f"Dice {v['id']}", "slug": "d20",
+                               "user": {"publicUsername": "maker"}, "license": {"name": "Creative Commons",
+                               "abbreviation": "CC BY"}, "image": {"filePath": f"media/prints/{v['id']}/t.png"},
+                               "stls": [{"id": "7", "name": "d20.stl", "fileSize": 100}]}}}).encode()
+        if q.startswith("mutation"):
+            seen_headers.append(headers)
+            return json.dumps({"data": {"getDownloadLink": {"ok": False, "errors": [
+                {"field": "__all__", "messages": ["turnstile_verification_failed"]}], "output": None}}}).encode()
+        raise AssertionError(q)
+    return post
+
+
+def test_blocked_downloads_list_the_models_to_fetch_by_hand(monkeypatch):
+    from test_references import png
+    heads = []
+    monkeypatch.setattr(MO, "_post", blocked_printables(heads))
+    monkeypatch.setattr(MO, "_get", lambda url, *a, **k: png() if "media.printables.com" in url else b"<html></html>")
+    monkeypatch.delenv("SHEP_PRINTABLES_TOKEN", raising=False)
+    a = Assistant(Config(), llm=FindLLM(), search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm())
+    res = a.ask("find a 3d model online for a 20 sided dice", mode="cad", effort="medium")
+    assert len(heads) == 1 and heads[0] is None             # asked once, then stopped trying
+    assert "[Dice 1](https://www.printables.com/model/1-d20)** by maker" in res.answer
+    assert "Licence: Creative Commons (CC BY)" in res.answer and "attach the STL" in res.answer
+    assert [f.path for f in res.files] == ["1_dice_1.png", "2_dice_2.png"]
+
+
+def test_printables_token_is_sent_only_for_downloads():
+    heads = []
+    p = MO.Printables(blocked_printables(heads), token="abc")
+    p.search("dice", 1)
+    assert heads == [{"Authorization": "Bearer abc"}] and p.manual and "turnstile" in p.blocked

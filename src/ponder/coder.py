@@ -53,6 +53,8 @@ Nothing else runs (no ls, cd, git, npm). Paths are relative to the project folde
 
 How to work:
 - Write a script with write_file, then run it. Keep scripts complete: write the whole file each time.
+  "content" is the plain file text inside a normal JSON string: no ``` fences, and line breaks escaped
+  once (\\n), not twice.
 - Plots: use matplotlib and save them, e.g. plt.savefig("results.png", dpi=150, bbox_inches="tight").
   Never call plt.show(). Saved pictures are shown to the user automatically.
 - 3D models: write STL files (numpy-stl, trimesh, or plain binary STL from numpy). They're shown in a
@@ -78,6 +80,51 @@ def _clip_history(messages: List[Dict[str, Any]], budget_chars: int) -> List[Dic
     while sum(len(str(m.get("content", ""))) for m in out) > budget_chars and len(out) > 6:
         del out[2:4]          # oldest step (assistant action + its result)
     return out
+
+
+FENCE = re.compile(r"^\s*```[\w+-]*[ \t]*\n(.*?)\n?```\s*$", re.S)
+TEXT_EXT = (".py", ".txt", ".md", ".csv", ".json", ".toml", ".cfg", ".ini", ".yaml", ".yml", ".html", ".js", ".css",
+            ".sh", ".bat", ".ps1", ".scad", ".xml", ".tex", ".rst")
+
+
+def clean_content(path: str, content: str) -> Tuple[str, List[str]]:
+    """Undo two things small models do when they put a file inside JSON: wrap it in a ``` fence, or
+    escape it twice so the file arrives as one line full of literal \\n. Returns (content, notes)."""
+    notes: List[str] = []
+    m = FENCE.match(content)
+    if m:
+        content = m.group(1) + "\n"
+        notes.append("removed the ``` fence around the file")
+    if "\n" not in content.strip() and "\\n" in content and path.lower().endswith(TEXT_EXT):
+        try:
+            fixed = json.loads('"' + content.replace("\n", "") + '"')
+        except ValueError:
+            fixed = content.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+        if fixed.count("\n") > content.count("\n"):
+            content = fixed
+            notes.append("the file came through as one line with literal \\n in it, so I turned those into real "
+                         "line breaks (write real newlines in the JSON string, escaped once)")
+            m = FENCE.match(content)
+            if m:
+                content = m.group(1) + "\n"
+                notes.append("removed the ``` fence around the file")
+    return content, notes
+
+
+def syntax_note(path: str, content: str) -> str:
+    """For .py files: say straight away if the file doesn't compile, showing the bad line."""
+    if not path.lower().endswith(".py"):
+        return ""
+    try:
+        compile(content, path, "exec")
+    except SyntaxError as e:
+        lines = content.splitlines()
+        bad = lines[e.lineno - 1] if e.lineno and 0 < e.lineno <= len(lines) else ""
+        return (f"\nWARNING: {path} doesn't compile: SyntaxError on line {e.lineno}: {e.msg}\n"
+                f"line {e.lineno} is: {bad[:300]!r}\nFix the file before running it.")
+    except (ValueError, OverflowError) as e:
+        return f"\nWARNING: {path} doesn't compile: {e}"
+    return ""
 
 
 def describe_action(step: Dict[str, Any]) -> str:
@@ -145,8 +192,14 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             answer = str(step.get("answer") or "").strip()
             break
         if action == "write_file":
+            path = str(step.get("path") or "")
+            content, notes = clean_content(path, str(step.get("content") or ""))
             try:
-                result = ws.write(str(step.get("path") or ""), str(step.get("content") or ""))
+                result = ws.write(path, content)
+                for n in notes:
+                    result += f"\nNote: {n}."
+                    r.trace.log("code", n)
+                result += syntax_note(path, content)
             except (ValueError, OSError) as e:
                 result = f"Couldn't write: {e}"
         elif action == "read_file":
@@ -162,6 +215,15 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             result = run.summary()
             r.trace.log("code", ("not run: " + run.refused) if run.refused else
                         (f"exit {run.code} in {run.seconds:.1f}s" if run.code is not None else "timed out"))
+            if "SyntaxError" in run.output:
+                target = next((w for w in command.split() if w.endswith(".py")), "")
+                try:
+                    src = ws.read(target) if target else ""
+                except ValueError:
+                    src = ""
+                if src and src.count("\n") <= 1 and len(src) > 200:
+                    result += (f"\n\n{target} is a single line of {len(src):,} characters: its line breaks are "
+                               "probably literal \\n. Write the file again with real line breaks.")
             key = command + "\n" + run.output[-300:]
             seen[key] = seen.get(key, 0) + 1
             if seen[key] >= 3:
@@ -210,6 +272,10 @@ def commands_md(runs: List[RunResult]) -> str:
     lines = []
     for x in runs[-12:]:
         status = "not run" if x.refused else ("ok" if x.ok else ("timed out" if x.code is None else f"exit {x.code}"))
+        if not x.ok and not x.refused:
+            last = next((ln.strip() for ln in reversed(x.output.splitlines()) if ln.strip()), "")
+            if last:
+                status += f" ({last[:100]})"
         lines.append(f"- `{x.command[:120]}`: {status}")
     more = f"\n- ... and {len(runs) - 12} earlier" if len(runs) > 12 else ""
     return "\n\n**Commands I ran**\n" + "\n".join(lines) + more

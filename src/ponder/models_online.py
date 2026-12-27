@@ -44,6 +44,8 @@ class ModelHit:
     license: str = ""
     files: List[Tuple[str, str]] = field(default_factory=list)     # (name, url)
     headers: Dict[str, str] = field(default_factory=dict)          # sent with file downloads
+    thumb: str = ""                    # a picture of the model (for ones you download yourself)
+    file_names: List[str] = field(default_factory=list)            # every printable file it has
 
 
 @dataclass
@@ -60,12 +62,12 @@ def _post_fetch(*args: Any, **kw: Any) -> bytes:
     return _post(*args, **kw)
 
 
-def _post(url: str, payload: Dict[str, Any], timeout: float = 30.0) -> bytes:
+def _post(url: str, payload: Dict[str, Any], timeout: float = 30.0, headers: Optional[Dict[str, str]] = None) -> bytes:
     """POST JSON (for GraphQL). A GraphQL error comes back as its JSON body, not an exception."""
     import urllib.error
     try:
-        return _get(url, {"Content-Type": "application/json", "Accept": "application/json"}, MAX_PAGE, timeout,
-                    body=json.dumps(payload).encode())
+        return _get(url, {"Content-Type": "application/json", "Accept": "application/json", **(headers or {})},
+                    MAX_PAGE, timeout, body=json.dumps(payload).encode())
     except urllib.error.HTTPError as e:
         body = e.read(200_000) if e.fp else b""
         if body.lstrip()[:1] == b"{":
@@ -298,29 +300,42 @@ class Thingiverse:
         return hits
 
 
+def printables_token() -> str:
+    return os.environ.get("SHEP_PRINTABLES_TOKEN", "").strip().removeprefix("Bearer ").strip()
+
+
 class Printables:
-    """Printables.com search and downloads through the GraphQL API the site itself uses. No key is needed,
-    but it isn't an official, documented API, so Printables may change it."""
+    """Printables.com through the GraphQL API the site itself uses (not an official, documented API).
+
+    Searching and model details work without an account. Since late 2026 Printables only hands out
+    download links to signed-in users (anonymous requests need a Cloudflare Turnstile check that only a
+    real browser passes), so without SHEP_PRINTABLES_TOKEN the models found are listed for you to
+    download yourself, with their pictures and links."""
 
     API = "https://api.printables.com/graphql/"
     # field names checked against the live API (Dec 2026); search items don't take a user {...}
     SEARCH = ("query SearchModels($query: String!, $limit: Int) { result: searchPrints2(query: $query, "
               "printType: print, limit: $limit) { items { id name slug } } }")
     FILES = ("query ModelFiles($id: ID!) { model: print(id: $id) { id name slug user { publicUsername } "
-             "stls { id name fileSize } } }")
-    LICENSE = "query ModelLicense($id: ID!) { model: print(id: $id) { license { name abbreviation } } }"
+             "image { filePath } license { name abbreviation } stls { id name fileSize } } }")
+    MEDIA = "https://media.printables.com/"
     LINK = ("mutation GetDownloadLink($id: ID!, $modelId: ID!, $fileType: DownloadFileTypeEnum!, "
             "$source: DownloadSourceEnum!) { getDownloadLink(id: $id, printId: $modelId, fileType: $fileType, "
-            "source: $source) { ok output { link } } }")
+            "source: $source) { ok errors { field messages } output { link } } }")
 
-    def __init__(self, poster: Callable[..., bytes] = _post_fetch, per_model: int = 3):
+    def __init__(self, poster: Callable[..., bytes] = _post_fetch, per_model: int = 3, token: Optional[str] = None):
         self.post = poster
         self.per_model = per_model
+        self.token = printables_token() if token is None else token
         self.problems: List[str] = []        # why models were skipped, for the reply
         self.tried: List[str] = []
+        self.manual: List[ModelHit] = []     # found, but Printables wouldn't let SHEP download them
+        self.blocked = ""                    # why downloads are refused (e.g. "turnstile_verification_failed")
 
-    def _gql(self, query: str, variables: Dict[str, Any]) -> Dict[str, Any]:
-        out = json.loads(self.post(self.API, {"query": query, "variables": variables}))
+    def _gql(self, query: str, variables: Dict[str, Any], auth: bool = False) -> Dict[str, Any]:
+        headers = {"Authorization": f"Bearer {self.token}"} if auth and self.token else None
+        payload = {"query": query, "variables": variables}
+        out = json.loads(self.post(self.API, payload, headers=headers) if headers else self.post(self.API, payload))
         if isinstance(out, dict) and out.get("errors") and isinstance(out.get("data"), dict) \
                 and not any(out["data"].values()):
             out["data"] = None
@@ -347,8 +362,8 @@ class Printables:
             hit = self.model(str(item.get("id", "")))
             if hit:
                 hits.append(hit)
-                if len(hits) >= n:
-                    break
+            if len(hits) >= n or len(self.manual) >= n:
+                break
         return hits
 
     def model(self, mid: str) -> Optional[ModelHit]:
@@ -366,10 +381,10 @@ class Printables:
         stls.sort(key=lambda f: (not str(f.get("name", "")).lower().endswith(".stl"), -int(f.get("fileSize") or 0)))
         files: List[Tuple[str, str]] = []
         why = ""
-        for f in stls[: self.per_model]:
+        for f in stls[: self.per_model] if not self.blocked else []:
             try:
                 got = self._gql(self.LINK, {"id": str(f["id"]), "modelId": mid, "fileType": "stl",
-                                            "source": "model_detail"}).get("getDownloadLink") or {}
+                                            "source": "model_detail"}, auth=True).get("getDownloadLink") or {}
             except Exception as e:
                 why = str(e)
                 continue
@@ -377,22 +392,30 @@ class Printables:
             if link:
                 files.append((str(f["name"]), str(link)))
             else:
-                why = "no download link: " + json.dumps(got.get("errors") or got)[:200]
-        if not files:
-            self.problems.append(f"Printables \"{m.get('name') or mid}\": {why or 'no download link'}")
-            return None
-        lic = ""
-        try:                                  # best effort: the field names here aren't documented
-            got_lic = (self._gql(self.LICENSE, {"id": mid}).get("model") or {}).get("license") or {}
-            lic = got_lic.get("name") or ""
-            if got_lic.get("abbreviation") and got_lic["abbreviation"] not in lic:
-                lic += f" ({got_lic['abbreviation']})"
-        except Exception:
-            pass
+                errs = got.get("errors") or []
+                why = "; ".join(m2 for e in errs for m2 in (e.get("messages") or [])) or json.dumps(got)[:200]
+                if not self.token or "turnstile" in why.lower() or "login" in why.lower() or not errs:
+                    self.blocked = why or "no download link"
+                    break
         slug = m.get("slug") or ""
-        return ModelHit(m.get("name") or f"Printables model {mid}",
-                        f"https://www.printables.com/model/{mid}" + (f"-{slug}" if slug else ""), "printables",
-                        (m.get("user") or {}).get("publicUsername", ""), lic, files)
+        page = f"https://www.printables.com/model/{mid}" + (f"-{slug}" if slug else "")
+        thumb = ((m.get("image") or {}).get("filePath") or "")
+        hit = ModelHit(m.get("name") or f"Printables model {mid}", page, "printables",
+                       (m.get("user") or {}).get("publicUsername", ""), "", files,
+                       thumb=self.MEDIA + thumb.lstrip("/") if thumb else "",
+                       file_names=[str(f.get("name")) for f in stls])
+        got_lic = m.get("license") or {}
+        lic = got_lic.get("name") or ""
+        if got_lic.get("abbreviation") and got_lic["abbreviation"] not in lic:
+            lic += f" ({got_lic['abbreviation']})"
+        hit.license = lic
+        if not files:
+            if self.blocked:
+                self.manual.append(hit)
+            else:
+                self.problems.append(f"Printables \"{hit.title}\": {why or 'no download link'}")
+            return None
+        return hit
 
 
 class WebModels:
@@ -458,5 +481,5 @@ def thingiverse_token() -> str:
     return os.environ.get("SHEP_THINGIVERSE_TOKEN", "").strip()
 
 
-__all__ = ["clean_query", "shorter_queries", "ModelHit", "Downloaded", "Printables", "Thingiverse", "WebModels", "threemf_to_stl", "download", "unpack", "is_stl",
+__all__ = ["printables_token", "clean_query", "shorter_queries", "ModelHit", "Downloaded", "Printables", "Thingiverse", "WebModels", "threemf_to_stl", "download", "unpack", "is_stl",
            "links_on_page", "github_raw", "thingiverse_token"]

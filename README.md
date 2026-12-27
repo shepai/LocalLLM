@@ -173,9 +173,16 @@ instead of designing from scratch. This works from chat mode too, when the conve
 3D models. It searches:
 
 1. the link you gave, if any;
-2. Printables, through the GraphQL API its own website uses. No account or key is needed, but it isn't
-   an official, documented API, so if Printables changes it this step may stop working until SHEP is
-   updated;
+2. Printables, through the GraphQL API its own website uses (not an official, documented API).
+   Searching works without an account, but Printables only gives download links to signed-in people,
+   so by default SHEP lists the models it found, with pictures and links: download one and attach it,
+   and SHEP shows and edits it. To let SHEP download them itself, give it your own sign-in token:
+   sign in on printables.com in Chrome, press F12, open **Network**, type `graphql` in the filter,
+   click any request, and under **Request Headers** copy the `authorization` value after `Bearer `.
+   Then `setx SHEP_PRINTABLES_TOKEN "that-value"` and restart SHEP. It's your login, so keep it
+   private; SHEP only sends it to api.printables.com when asking for a download link. It expires
+   after a while (SHEP then says so), and automated downloads may not fit Printables' terms, so
+   it's your call;
 3. Thingiverse, only if you have an app token (`setx SHEP_THINGIVERSE_TOKEN "your-token"`). New
    Thingiverse apps currently can't be created, so most people will skip this;
 4. the web, for pages that link STL files directly (GitHub repositories, project pages, ...).

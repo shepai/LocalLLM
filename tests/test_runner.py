@@ -139,3 +139,38 @@ def test_run_code_can_be_turned_off(monkeypatch):
     monkeypatch.setenv("SHEP_RUN_CODE", "0")
     r = Researcher(Config(), llm=FakeLLM(), search=FakeSearch(), fetcher=FakeFetcher(), mode=load_modes().get("code"))
     assert not r._wants_run("run this script")
+
+
+class EscapingLLM(CoderLLM):
+    """Sends the script fenced and double-escaped, as small models do: one line full of literal \\n."""
+
+    def chat(self, model, messages, *, temperature=0.7, schema=None, think=None, **kw):
+        if "Reply with ONE JSON object per turn" not in messages[0]["content"]:
+            return super().chat(model, messages, temperature=temperature, schema=schema, think=think)
+        n = len([m for m in messages if m["role"] == "assistant"])
+        self.steps.append(messages[-1]["content"])
+        if n == 0:
+            mangled = json.dumps("```python\n" + PLOT + "```")[1:-1]
+            return ChatResponse(json.dumps({"action": "write_file", "path": "plot.py", "content": mangled}))
+        if n == 1:
+            return ChatResponse(json.dumps({"action": "run", "command": "python plot.py"}))
+        return ChatResponse(json.dumps({"action": "finish", "answer": "Done."}))
+
+
+def test_double_escaped_and_fenced_files_are_repaired(tmp_path):
+    llm = EscapingLLM()
+    res = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "plot sin x", mode="code", workspace=tmp_path / "ws")
+    assert "literal" in llm.steps[1] and "doesn't compile" not in llm.steps[1]
+    assert "peak 1.0" in llm.steps[2]
+    assert [f.path for f in res.files][:1] == ["sine.png"] and "`python plot.py`: ok" in res.answer
+
+
+def test_syntax_errors_are_reported_on_write_and_in_the_summary(tmp_path):
+    from ponder.coder import commands_md, syntax_note
+    assert "SyntaxError on line 2" in syntax_note("a.py", "x = 1\nif x\n")
+    assert syntax_note("a.txt", "if x") == "" and syntax_note("a.py", "x = 1\n") == ""
+    w = Workspace(tmp_path / "ws")
+    w.write("bad.py", "x = (\n")
+    w.run("python bad.py")
+    assert "exit 1 (SyntaxError" in commands_md(w.log)

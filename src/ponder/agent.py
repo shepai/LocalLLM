@@ -1237,6 +1237,42 @@ class Researcher:
         return Result(original, answer, "code", [], 0, [], [], {}, self.trace, self.config.effort, elapsed, out,
                       [f.path for f in self.files], problems, self.mode.id if self.mode else "")
 
+    def _models_to_fetch(self, original: str, printables: Any, problems: List[str], start: float,
+                         want: int) -> Result:
+        """Printables found models but won't let SHEP download them: list them with pictures and links,
+        so the user can download one and attach it."""
+        from .models_online import _fetch
+        from .references import image_kind
+        out: List[OutputFile] = []
+        lines = []
+        for i, hit in enumerate(printables.manual[:want], 1):
+            by = f" by {hit.author}" if hit.author else ""
+            files = ", ".join(hit.file_names[:4]) + (f" and {len(hit.file_names) - 4} more" if len(hit.file_names) > 4 else "")
+            lines.append(f"**{i}. [{hit.title}]({hit.page})**{by}  \nLicence: {hit.license or 'see the page'}  \n"
+                         f"Files: {files}")
+            if hit.thumb:
+                try:
+                    data = _fetch(hit.thumb, None, 5_000_000, 15.0)
+                    kind = image_kind(data)
+                    if kind:
+                        slug = re.sub(r"[^a-z0-9]+", "_", hit.title.lower()).strip("_")[:40] or "model"
+                        out.append(OutputFile(f"{i}_{slug}.{'png' if kind == 'png' else 'jpg'}", data=data))
+                except Exception:
+                    pass
+        how = ("set SHEP_PRINTABLES_TOKEN to your own signed-in Printables token" if not printables.token else
+               "your SHEP_PRINTABLES_TOKEN was refused: it has probably expired, so copy a fresh one")
+        answer = (f"I found {len(lines)} model{'s' if len(lines) > 1 else ''} on Printables, but Printables now "
+                  "only lets signed-in people download files, so I can't fetch them myself.\n\n" + "\n\n".join(lines) +
+                  "\n\nTap one, press **Download** on Printables, then attach the STL (or 3MF) here with **+ Files**. "
+                  "I'll show it in the viewer and edit it however you like, e.g. \"make it green\" or \"make it 20% "
+                  f"bigger\". (For SHEP to download them itself, {how}: see the README.)")
+        if problems:
+            answer += "\n\nAlso:\n" + "\n".join(f"- {p}" for p in problems[:3])
+        self.trace.log("done", f"listed {len(lines)} Printables model(s) to download by hand")
+        return Result(original, answer, "design", [], 0, [], [], {}, self.trace, self.config.effort,
+                      time.monotonic() - start, out, [f.path for f in self.files], problems,
+                      self.mode.id if self.mode else "")
+
     def _about_3d(self, text: str, history: Optional[List[Message]] = None) -> bool:
         """In other modes: is this about a 3D model (now or in the last few messages)?"""
         recent = " ".join(str(m.get("content", ""))[:600] for m in (history or [])[-4:])
@@ -1303,6 +1339,10 @@ class Researcher:
                 problems.append(f"Printables search failed ({type(e).__name__}: {e}).")
                 self.trace.log("models", f"Printables search failed: {e}")
             problems += printables.problems[:3]
+            if printables.blocked:
+                self.trace.log("models", "Printables won't give download links to SHEP"
+                               + (" (signed-in token refused)" if printables.token else " without signing in")
+                               + f": {printables.blocked[:80]}")
             token = thingiverse_token()
             if token and len(hits) < want:
                 self.trace.log("models", f"searching Thingiverse for: {query}")
@@ -1364,6 +1404,8 @@ class Researcher:
         if out:
             out.append(OutputFile("models/SOURCES.md", "\n".join(credits)))
         elapsed = time.monotonic() - start
+        if not found and printables.manual:
+            return self._models_to_fetch(original, printables, problems, start, want)
         if not found:
             answer = ("I couldn't find a downloadable STL for that on Printables or the web. Try other words (\"hilux "
                       "body 1:24\"), or paste a link to a model page or an .stl/.3mf/.zip file and I'll fetch it.")
