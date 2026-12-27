@@ -239,11 +239,18 @@ file is in the download zip.
   ("now add a legend") carries on with the same files. It's deleted with the chat, or after 30 days
   untouched (`--keep-days`). In the terminal: `shep -w myfolder "..."`.
 - **What it may run:** `python` (scripts, `-c`, `-m`), `pip install|uninstall|list|show|freeze`,
-  `python -m venv`, and `pytest`. Nothing else, one command at a time (no pipes or `&&`), and every
-  path must stay inside the project folder.
-- **venv:** the first `pip install` makes `.venv` in the project folder, which can see SHEP's own
-  packages (numpy, matplotlib if you have it), so installs never touch SHEP's environment. After that,
-  `python` uses the venv.
+  `pytest`, and venv commands: `python -m venv NAME [--python 3.11] [--clear]`, `use NAME` (switch the
+  active venv), `venvs` (list venvs and Python versions), and `python3.11 ...`, `py -3.11 ...` or
+  `NAME/Scripts/python ...` for a particular one. Nothing else, one command at a time (no pipes or
+  `&&`), and every path must stay inside the project folder. It can also download files and GitHub
+  repos into the folder, search the web and read pages (for docs, or which Python a package supports).
+- **venvs and Python versions:** a project can have several venvs, each with its own Python version.
+  Installed versions are found through the Windows `py` launcher or `pythonX.Y` on PATH. A version you
+  don't have is fetched by [uv](https://github.com/astral-sh/uv), which SHEP installs into
+  `~/.shep/tools/uv` the first time it's needed. Venvs are isolated from SHEP's own packages (add
+  `--system-site-packages` to share them), so a project's installs can't clash with SHEP's. When pip
+  says "No matching distribution" or reports a conflict, SHEP is nudged to make a venv with a Python
+  version the package supports rather than going round in circles.
 - **Limits:** 3 minutes per command (15 for pip), output trimmed for the model, API keys and tokens
   removed from the environment, and plots save instead of opening windows.
 - **It isn't a sandbox.** The command list stops SHEP starting other programs, but a Python script can

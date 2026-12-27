@@ -1,5 +1,6 @@
 """Running code: the project folder, allowed commands, and the write-run-fix loop (real subprocesses)."""
 import json
+import os
 import sys
 
 import pytest
@@ -30,13 +31,47 @@ def test_commands_allowed_and_refused(tmp_path):
         w.write(".venv/lib/x.py", "")
 
 
-def test_venv_sees_shep_packages_and_is_used_after(tmp_path):
+def test_venvs_are_isolated_named_and_switchable(tmp_path):
     w = Workspace(tmp_path / "ws")
     assert w.run("python -m venv .venv").ok and w.venv_python().exists()
-    r = w.run('python -c "import sys, numpy; print(sys.prefix)"')
+    r = w.run('python -c "import sys; print(sys.prefix)"')
     assert r.ok and r.output.endswith(".venv")
+    assert "No module named 'numpy'" in w.run('python -c "import numpy"').output     # isolated from SHEP's packages
     assert w.run("pip list").ok
-    assert ".venv" not in w.listing().split("The folder")[0]          # venv files aren't listed
+    r = w.run("python -m venv sci --system-site-packages")
+    assert r.ok and "sci" in r.output and w.active == "sci"
+    assert w.run('python -c "import numpy, sys; print(sys.prefix)"').output.endswith("sci")
+    assert w.run("use .venv").ok and w.active == ".venv"
+    assert w.run('sci/bin/python -c "import numpy; print(42)"' if os.name != "nt" else
+                 'sci/Scripts/python -c "import numpy; print(42)"').output == "42"
+    again = w.run("python -m venv sci")
+    assert again.ok and "already exists" in again.output and w.active == "sci"
+    v = f"{sys.version_info[0]}.{sys.version_info[1]}"
+    assert w.run(f"python{v} -c \"print('ok')\"").output == "ok"
+    listing = w.listing()
+    assert "* sci" in listing and "  .venv" in listing and v in listing
+    assert ".venv/" not in listing.split("Venvs")[0]                  # venv files aren't listed as project files
+    assert not w.run("python -m venv a b").ok and not w.run("python -m venv x --foo").ok
+    assert not w.run("../other/bin/python x.py").ok
+    assert "--clear" in w.run(f"python -m venv sci --python 2.7").output or not w.run("python -m venv sci --python 2.7").ok
+
+
+def test_a_missing_python_version_is_fetched_with_uv(tmp_path, monkeypatch):
+    import ponder.runner as R
+    calls = []
+    monkeypatch.setattr(R, "python_versions", lambda: {"3.12": sys.executable})
+    monkeypatch.setattr(R, "find_uv", lambda install=False: "/fake/uv")
+    w = Workspace(tmp_path / "ws")
+
+    def fake_exec(argv, shown, timeout, log=True, venv=None):
+        calls.append(argv)
+        (tmp_path / "ws" / "tf311").mkdir()
+        (tmp_path / "ws" / "tf311" / "pyvenv.cfg").write_text("version = 3.11.9\n")
+        return R.RunResult(shown, True, 0, "", 0.1)
+    monkeypatch.setattr(w, "_exec", fake_exec)
+    r = w.run("python -m venv tf311 --python 3.11")
+    assert calls == [["/fake/uv", "venv", "--seed", "--python", "3.11", str(tmp_path / "ws" / "tf311")]]
+    assert r.ok and "fetched by uv" in r.output and w.active == "tf311"
 
 
 def test_secrets_are_kept_out_and_timeouts_stop(tmp_path, monkeypatch):
@@ -308,3 +343,63 @@ def test_check_prompt_asks_for_prints_and_describes_the_plot(tmp_path):
     ws.run("python p.py")
     text = check_prompt(r, ws, before, "plot it")
     assert llm.looked == ["qwen3-vl:8b"] and "the best fitness gets worse" in text and "peak 1.0" in text
+
+
+def test_downloading_a_github_repo_unpacks_it(tmp_path, monkeypatch):
+    import io
+    import zipfile
+    import ponder.models_online as MO
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("OpenEduBot-main/README.md", "# OpenEduBot")
+        z.writestr("OpenEduBot-main/sim/robot.xml", "<mujoco/>")
+        z.writestr("OpenEduBot-main/../../evil.py", "boom")
+    got = []
+    monkeypatch.setattr(MO, "_get", lambda url, *a, **k: (got.append(url), buf.getvalue())[1])
+    w = Workspace(tmp_path / "ws")
+    msg = w.download("https://github.com/shepai/OpenEduBot")
+    assert got == ["https://codeload.github.com/shepai/OpenEduBot/zip/HEAD"]
+    assert "2 files" in msg and (tmp_path / "ws" / "OpenEduBot" / "sim" / "robot.xml").exists()
+    assert not (tmp_path / "evil.py").exists() and not (tmp_path / "ws" / "evil.py").exists()
+    monkeypatch.setattr(MO, "_get", lambda url, *a, **k: b"a,b\n1,2\n")
+    assert "downloaded data.csv" in w.download("https://example.com/data.csv")
+
+
+def test_error_hints():
+    from ponder.coder import error_hint
+    from ponder.runner import RunResult
+    w = None
+
+    class W:
+        def venvs(self):
+            return {}
+        active = ""
+
+        def venv_version(self, d):
+            return ""
+    hint = error_hint(RunResult("pip install tensorflow==2.13.0", False, 1,
+                                "ERROR: No matching distribution found for tensorflow==2.13.0", 1.0), W())
+    assert "--python 3.11" in hint and "search_web" in hint
+    assert "fresh venv" in error_hint(RunResult("pip install x", False, 1, "ResolutionImpossible", 1.0), W())
+    assert "pip install cv2" in error_hint(RunResult("python a.py", False, 1,
+                                                     "ModuleNotFoundError: No module named 'cv2'", 1.0), W())
+    assert error_hint(RunResult("python a.py", True, 0, "ok", 1.0), W()) == ""
+
+
+def test_python_versions_from_the_windows_launcher(monkeypatch):
+    import subprocess
+    import ponder.runner as R
+    out = (" -V:3.12 *        C:\\Users\\d\\AppData\\Local\\Programs\\Python\\Python312\\python.exe\n"
+           " -V:3.11          C:\\Program Files\\Python311\\python.exe\n"
+           " -3.9-64          C:\\Python39\\python.exe\n")
+    monkeypatch.setattr(R, "_VERSIONS", None)
+    monkeypatch.setattr(R.os, "name", "nt")
+    monkeypatch.setattr(R.shutil, "which", lambda name: "C:/py.exe" if name == "py" else None)
+    monkeypatch.setattr(R, "find_uv", lambda install=False: "")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, out.encode(), b""))
+    try:
+        v = R.python_versions()
+    finally:
+        R._VERSIONS = None
+    assert v["3.11"] == "C:\\Program Files\\Python311\\python.exe" and v["3.9"].endswith("Python39\\python.exe")
+    assert "3.12" in v

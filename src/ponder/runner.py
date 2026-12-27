@@ -1,11 +1,16 @@
 """Running code for SHEP: a folder per chat where it writes files and runs Python, pip and venvs.
 
 What SHEP may run (no other programs, no shell):
-    python <script or -c/-m ...>      with the folder's venv once it has one, else SHEP's own Python
-    pip install|uninstall|list|show|freeze ...    always into the folder's venv (made on first use,
-                                       able to see SHEP's own packages, so numpy etc. are there already)
-    python -m venv <name>              makes (or reuses) the folder's venv
+    python <script or -c/-m ...>      with the active venv once there is one, else SHEP's own Python
+    pip install|uninstall|list|show|freeze ...    into the active venv (.venv is made on first use)
+    python -m venv NAME [--python 3.11] [--clear] [--system-site-packages]
+                                       a venv in the folder, with any Python version: installed ones are
+                                       found (py launcher, pythonX.Y on PATH), others are fetched with uv
+    python3.11 ... / py -3.11 ... / NAME/Scripts/python ...    a particular Python or venv
+    use NAME / venvs                   pick the active venv / list venvs and Python versions
     pytest ...                         python -m pytest
+Venvs are isolated from SHEP's own packages unless --system-site-packages is given, so a project's
+installs can't clash with what SHEP has installed.
 Every path in a command must stay inside the folder. Commands run with a time limit, with output
 cut to a readable size, and without secrets (API keys, tokens) in the environment. Plots save
 instead of opening windows (MPLBACKEND=Agg).
@@ -26,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-SKIP_DIRS = {".venv", "venv", "env", "__pycache__", ".pytest_cache", ".mypy_cache", ".git", "node_modules",
+SKIP_DIRS = {".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".git", "node_modules",
              ".ipynb_checkpoints"}
 SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|SESSION|^SHEP_", re.I)
 PIP_COMMANDS = {"install", "uninstall", "list", "show", "freeze", "check", "download", "wheel"}
@@ -82,8 +87,10 @@ class Workspace:
         p = (self.root / rel).resolve()
         if p != self.root and self.root not in p.parents:
             raise ValueError(f"{rel!r} is outside the project folder")
-        if any(part in SKIP_DIRS for part in p.relative_to(self.root).parts[:-1]):
-            raise ValueError(f"{rel!r} is inside an environment folder")
+        parts = p.relative_to(self.root).parts
+        for i in range(1, len(parts)):
+            if parts[i - 1] in SKIP_DIRS or (self.root.joinpath(*parts[:i]) / "pyvenv.cfg").exists():
+                raise ValueError(f"{rel!r} is inside a venv or cache folder")
         return p
 
     def write(self, rel: str, content: str) -> str:
@@ -127,30 +134,147 @@ class Workspace:
         lines = [f"{path} ({size:,} bytes)" for path, (size, _) in items[:limit]]
         if len(items) > limit:
             lines.append(f"... and {len(items) - limit} more")
-        venv = " The folder has a venv (.venv): python and pip use it." if self.venv_python().exists() else ""
-        return ("\n".join(lines) if lines else "(empty)") + venv
+        return ("\n".join(lines) if lines else "(empty)") + "\n" + self.describe_venvs()
 
-    # ----- venv ---------------------------------------------------------------------------
+    # ----- venvs ---------------------------------------------------------------------------
+    @staticmethod
+    def _venv_python_in(folder: Path) -> Path:
+        return folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+    def venvs(self) -> Dict[str, Path]:
+        """The folder's venvs: name -> folder (any top-level folder with a pyvenv.cfg)."""
+        out: Dict[str, Path] = {}
+        try:
+            for d in sorted(self.root.iterdir()):
+                if d.is_dir() and (d / "pyvenv.cfg").exists():
+                    out[d.name] = d
+        except OSError:
+            pass
+        return out
+
+    @property
+    def active(self) -> str:
+        """The venv python and pip use: the last one made or picked with `use NAME`."""
+        names = self.venvs()
+        try:
+            chosen = (self.root / ".shep-venv").read_text(encoding="utf-8").strip()
+        except OSError:
+            chosen = ""
+        if chosen in names:
+            return chosen
+        return ".venv" if ".venv" in names else (next(iter(names)) if names else "")
+
+    def _set_active(self, name: str) -> None:
+        (self.root / ".shep-venv").write_text(name, encoding="utf-8")
+
     @property
     def venv(self) -> Path:
-        return self.root / ".venv"
+        return self.root / (self.active or ".venv")
 
     def venv_python(self) -> Path:
-        return self.venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        return self._venv_python_in(self.venv)
 
     def python(self) -> str:
         vp = self.venv_python()
-        return str(vp) if vp.exists() else self.base_python
+        return str(vp) if self.active and vp.exists() else self.base_python
 
-    def make_venv(self) -> RunResult:
+    def venv_version(self, folder: Path) -> str:
+        try:
+            cfg = (folder / "pyvenv.cfg").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        m = re.search(r"^\s*(?:version|version_info)\s*=\s*(\d+\.\d+)", cfg, re.M)
+        return m.group(1) if m else ""
+
+    def make_venv(self, name: str = ".venv", version: str = "", clear: bool = False,
+                  system_site: bool = False) -> RunResult:
+        """Make (or reuse) a venv in the folder, with a given Python version if asked for. A version that
+        isn't installed is fetched with uv (installed into ~/.shep/tools the first time)."""
         start = time.monotonic()
-        if self.venv_python().exists():
-            return RunResult("python -m venv .venv", True, 0, "the venv already exists (.venv)", 0.0)
-        # --system-site-packages: SHEP's own packages (numpy, ...) are already there, installs go in the venv
-        r = self._exec([self.base_python, "-m", "venv", "--system-site-packages", str(self.venv)],
-                       "python -m venv .venv", self.pip_timeout)
+        shown = f"make venv {name}" + (f" with Python {version}" if version else "")
+        try:
+            folder = self.path(name)
+        except ValueError as e:
+            return RunResult(shown, False, None, "", 0.0, str(e))
+        if folder.parent != self.root:
+            return RunResult(shown, False, None, "", 0.0, "make venvs at the top of the project folder (a plain name)")
+        if (folder / "pyvenv.cfg").exists() and not clear:
+            have = self.venv_version(folder)
+            if not version or have == version:
+                self._set_active(name)
+                return RunResult(shown, True, 0, f"{name} already exists (Python {have or '?'}); python and pip now "
+                                 f"use it. To start it fresh, add --clear.", 0.0)
+            return RunResult(shown, False, 1, f"{name} already exists with Python {have}, not {version}. Pick another "
+                             "name, or add --clear to replace it.", 0.0)
+        if folder.exists() and clear:
+            shutil.rmtree(folder, ignore_errors=True)
+        flags = ["--system-site-packages"] if system_site else []
+        exe = self.base_python
+        if version:
+            found = python_versions().get(version)
+            if found:
+                exe = found
+            else:
+                uv = find_uv(install=True)
+                if not uv:
+                    return RunResult(shown, False, 1, f"Python {version} isn't installed, and uv (which can fetch "
+                                     "it) couldn't be set up. Installed: " + (", ".join(python_versions()) or "none"),
+                                     time.monotonic() - start)
+                r = self._exec([uv, "venv", "--seed", "--python", version, *flags, str(folder)], shown,
+                               self.pip_timeout, log=False)
+                r.seconds = time.monotonic() - start
+                if r.ok:
+                    self._set_active(name)
+                    r.output = (r.output + f"\nMade {name} with Python {version} (fetched by uv); python and pip "
+                                "now use it.").strip()
+                return r
+        r = self._exec([exe, "-m", "venv", *flags, str(folder)], shown, self.pip_timeout, log=False)
         r.seconds = time.monotonic() - start
+        if r.ok:
+            self._set_active(name)
+            v = self.venv_version(folder)
+            r.output = (r.output + f"\nMade {name} (Python {v or '?'}); python and pip now use it.").strip()
         return r
+
+    # ----- downloads -------------------------------------------------------------------------
+    def download(self, url: str, rel: str = "", unzip: bool = True) -> str:
+        """Fetch a public URL into the folder. A GitHub repository page comes as the repo's files;
+        a .zip is unpacked (safely) into a folder."""
+        from .models_online import MAX_ZIP_TOTAL, _fetch
+        import io
+        import zipfile
+        gh = re.match(r"https?://github\.com/([\w.-]+)/([\w.-]+?)(?:\.git)?/?(?:tree/([^?#]+))?$", url.strip())
+        if gh:
+            ref = gh.group(3) or "HEAD"
+            name = gh.group(2)
+            url = f"https://codeload.github.com/{gh.group(1)}/{name}/zip/{ref}"
+            rel = rel or name
+        name = rel or (url.split("?")[0].rstrip("/").rsplit("/", 1)[-1] or "download")
+        data = _fetch(url, None, 300_000_000, 120.0)
+        if unzip and data[:2] == b"PK":
+            dest = self.path(re.sub(r"\.zip$", "", name, flags=re.I) or "download")
+            total, count = 0, 0
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                members = [m for m in z.infolist() if not m.is_dir()]
+                # GitHub zips put everything in one top folder (repo-main/): drop it
+                tops = {m.filename.split("/", 1)[0] for m in members}
+                strip = len(tops) == 1 and all("/" in m.filename for m in members)
+                for m in members:
+                    inner = m.filename.split("/", 1)[1] if strip else m.filename
+                    total += m.file_size
+                    if total > MAX_ZIP_TOTAL or count > 20_000:
+                        raise ValueError("the zip is too big to unpack")
+                    target = (dest / inner).resolve()
+                    if dest.resolve() not in target.parents:
+                        continue                                   # a path trying to escape the folder
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(z.read(m))
+                    count += 1
+            return f"downloaded and unpacked {count} files into {dest.relative_to(self.root).as_posix()}/"
+        p = self.path(name)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return f"downloaded {p.relative_to(self.root).as_posix()} ({len(data):,} bytes)"
 
     # ----- commands -------------------------------------------------------------------------
     def _check_paths(self, args: List[str]) -> Optional[str]:
@@ -170,8 +294,29 @@ class Workspace:
                     return str(e)
         return None
 
+    def _interpreter(self, word: str, args: List[str]) -> Tuple[Optional[str], List[str], str, str]:
+        """Which Python a command names: (exe or None for the active venv, remaining args, version, refusal)."""
+        low = word.lower().removesuffix(".exe")
+        base = low.rsplit("/", 1)[-1]
+        if "/" in low:                                     # .venv/Scripts/python, tf311/bin/python3
+            p = Path(os.path.normpath(self.root / word))       # not resolve(): venv pythons are often symlinks
+            if os.name == "nt" and not p.exists():
+                p = Path(str(p) + ".exe")
+            venv = p.parent.parent
+            if (self.root not in p.parents or venv.parent != self.root or not (venv / "pyvenv.cfg").exists()
+                    or not p.exists() or not re.match(r"python(3(\.\d+)?)?$", base)):
+                return None, args, "", f"{word} isn't a Python in one of the project's venvs"
+            return str(p), args, "", ""
+        m = re.match(r"python(\d\.\d+)$", base)
+        if m:
+            return "", args, m.group(1), ""
+        if base == "py" and args and re.match(r"^-\d\.\d+$", args[0]):
+            return "", args[1:], args[0][1:], ""
+        return None, args, "", ""
+
     def parse(self, command: str) -> Tuple[Optional[List[str]], str, str]:
-        """(argv, kind, refusal). kind is "python", "pip", "venv" or "pytest"."""
+        """(argv, kind, refusal). kind is "python", "pip", "venv", "use", "venvs" or "pytest".
+        For "venv", argv is [name, version, "clear"/"", "system"/""]."""
         command = command.strip()
         try:
             lex = shlex.shlex(command.replace("\\", "/"), posix=True, punctuation_chars="|;&<>")
@@ -185,47 +330,77 @@ class Workspace:
             return None, "", "only one plain command at a time: no pipes, redirects, ';' or '&&'"
         first = words[0].lower().rsplit("/", 1)[-1].removesuffix(".exe")
         args = words[1:]
-        if first in ("python", "python3", "py"):
+        if first == "use":
+            return (args[:1], "use", "") if len(args) == 1 else (None, "", "use NAME: pick which venv python/pip use")
+        if first == "venvs":
+            return [], "venvs", ""
+        exe: Optional[str] = None
+        version = ""
+        if re.match(r"(python(3|\d\.\d+)?|py)$", first) or "/" in words[0]:
+            exe, args, version, refused = self._interpreter(words[0], args)
+            if refused:
+                return None, "", refused
+            first = "python"
+        if first == "python":
+            if args[:2] == ["-m", "venv"]:
+                rest = args[2:]
+                opts = {a for a in rest if a.startswith("-")}
+                pyver = ""
+                for i, a in enumerate(rest):
+                    if a == "--python" and i + 1 < len(rest):
+                        pyver = rest[i + 1]
+                    elif a.startswith("--python="):
+                        pyver = a.split("=", 1)[1]
+                names = [a for i, a in enumerate(rest) if not a.startswith("-") and not (i and rest[i - 1] == "--python")]
+                if len(names) != 1:
+                    return None, "", "python -m venv NAME (one name; add --python 3.11 for another Python version)"
+                unknown = opts - {"--clear", "--system-site-packages", "--upgrade-deps"} - {o for o in opts
+                                                                                        if o.startswith("--python")}
+                if unknown:
+                    return None, "", f"venv options allowed: --clear, --system-site-packages, --python X.Y (not {sorted(unknown)})"
+                return [names[0], pyver or version, "clear" if "--clear" in opts else "",
+                        "system" if "--system-site-packages" in opts else ""], "venv", ""
             if args[:2] == ["-m", "pip"]:
                 first, args = "pip", args[2:]
-            elif args[:2] == ["-m", "venv"]:
-                return [], "venv", ""
             elif args[:2] == ["-m", "pytest"]:
                 first, args = "pytest", args[2:]
         if first in ("pip", "pip3"):
             if not args or args[0] not in PIP_COMMANDS:
                 return None, "", f"pip commands allowed: {', '.join(sorted(PIP_COMMANDS))}"
             if any(a in PIP_BLOCKED for a in args):
-                return None, "", "pip installs only go into the project's venv (no --target/--user/--prefix)"
+                return None, "", "pip installs only go into a project venv (no --target/--user/--prefix)"
             bad = self._check_paths(args[1:])
-            return (None, "", bad) if bad else (["-m", "pip", *args], "pip", "")
+            return (None, "", bad) if bad else ([exe or "", version, "-m", "pip", *args], "pip", "")
         if first == "pytest":
             bad = self._check_paths(args)
-            return (None, "", bad) if bad else (["-m", "pytest", *args], "pytest", "")
-        if first in ("python", "python3", "py"):
+            return (None, "", bad) if bad else ([exe or "", version, "-m", "pytest", *args], "pytest", "")
+        if first == "python":
             if not args:
                 return None, "", "python needs a script, -c or -m (there's no interactive prompt)"
             if args[0] == "-c":
-                return args, "python", ""
+                return [exe or "", version, *args], "python", ""
             bad = self._check_paths(args[2:] if args[0] == "-m" else args)
-            return (None, "", bad) if bad else (args, "python", "")
-        return None, "", ("only python, pip, pytest and 'python -m venv' can run here "
+            return (None, "", bad) if bad else ([exe or "", version, *args], "python", "")
+        return None, "", ("only python, pip, pytest, 'python -m venv NAME', 'use NAME' and 'venvs' can run here "
                           f"(not {words[0]!r})")
 
-    def env(self) -> Dict[str, str]:
+    def env(self, venv: Optional[Path] = None) -> Dict[str, str]:
         env = {k: v for k, v in os.environ.items() if not SECRET.search(k)}
         env.update(MPLBACKEND="Agg", PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
                    PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_NO_INPUT="1")
-        if self.venv_python().exists():
-            env["VIRTUAL_ENV"] = str(self.venv)
-            env["PATH"] = str(self.venv_python().parent) + os.pathsep + env.get("PATH", "")
-        env.pop("PYTHONHOME", None)
+        for k in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX"):
+            env.pop(k, None)
+        venv = venv if venv is not None else (self.venv if self.active else None)
+        if venv is not None:
+            env["VIRTUAL_ENV"] = str(venv)
+            env["PATH"] = str(self._venv_python_in(venv).parent) + os.pathsep + env.get("PATH", "")
         return env
 
-    def _exec(self, argv: List[str], shown: str, timeout: float) -> RunResult:
+    def _exec(self, argv: List[str], shown: str, timeout: float, log: bool = True,
+              venv: Optional[Path] = None) -> RunResult:
         start = time.monotonic()
         try:
-            p = subprocess.run(argv, cwd=self.root, env=self.env(), capture_output=True, timeout=timeout,
+            p = subprocess.run(argv, cwd=self.root, env=self.env(venv), capture_output=True, timeout=timeout,
                                stdin=subprocess.DEVNULL,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             out = (p.stdout or b"").decode("utf-8", "replace") + (p.stderr or b"").decode("utf-8", "replace")
@@ -236,8 +411,18 @@ class Workspace:
                           time.monotonic() - start)
         except OSError as e:
             r = RunResult(shown, False, None, f"couldn't start: {e}", time.monotonic() - start)
-        self.log.append(r)
+        if log:
+            self.log.append(r)
         return r
+
+    def describe_venvs(self) -> str:
+        names = self.venvs()
+        act = self.active
+        lines = [f"{'* ' if n == act else '  '}{n} (Python {self.venv_version(d) or '?'})" for n, d in names.items()]
+        vers = python_versions()
+        return (("Venvs (* = the one python and pip use):\n" + "\n".join(lines)) if lines else "No venvs yet.") + \
+            ("\nPython versions installed: " + ", ".join(vers) if vers else "") + \
+            "\nOther versions can be fetched: python -m venv NAME --python 3.11"
 
     def run(self, command: str) -> RunResult:
         argv, kind, refused = self.parse(command)
@@ -246,16 +431,123 @@ class Workspace:
             self.log.append(r)
             return r
         if kind == "venv":
-            r = self.make_venv()
+            r = self.make_venv(argv[0], argv[1], argv[2] == "clear", argv[3] == "system")
+            r.command = command
             self.log.append(r)
             return r
+        if kind == "use":
+            names = self.venvs()
+            if argv[0] not in names:
+                r = RunResult(command, False, 1, f"no venv called {argv[0]!r}. " + self.describe_venvs(), 0.0)
+            else:
+                self._set_active(argv[0])
+                r = RunResult(command, True, 0, f"python and pip now use {argv[0]} "
+                              f"(Python {self.venv_version(names[argv[0]]) or '?'})", 0.0)
+            self.log.append(r)
+            return r
+        if kind == "venvs":
+            r = RunResult(command, True, 0, self.describe_venvs(), 0.0)
+            self.log.append(r)
+            return r
+        exe, version, rest = argv[0], argv[1], argv[2:]
+        venv: Optional[Path] = None
+        if version and not exe:
+            # python3.11 ...: a venv with that version if there is one, else that installed Python
+            match = [d for d in self.venvs().values() if self.venv_version(d) == version]
+            if match:
+                venv = match[0]
+                exe = str(self._venv_python_in(venv))
+            else:
+                exe = python_versions().get(version, "")
+                if not exe:
+                    r = RunResult(command, False, 1, f"Python {version} isn't installed. Make a venv with it: "
+                                  f"python -m venv py{version.replace('.', '')} --python {version}", 0.0)
+                    self.log.append(r)
+                    return r
+        elif exe:
+            venv = Path(exe).parent.parent
         if kind == "pip":
-            if not self.venv_python().exists():
-                made = self.make_venv()
-                if not made.ok:
-                    return made
-            return self._exec([str(self.venv_python()), *argv], command, self.pip_timeout)
-        return self._exec([self.python(), *argv], command, self.run_timeout)
+            if not exe:
+                if not self.active:
+                    made = self.make_venv(".venv")
+                    if not made.ok:
+                        self.log.append(made)
+                        return made
+                exe, venv = str(self.venv_python()), self.venv
+            elif venv is None or not (venv / "pyvenv.cfg").exists():
+                r = RunResult(command, False, None, "", 0.0, "pip only installs into a project venv")
+                self.log.append(r)
+                return r
+            return self._exec([exe, *rest], command, self.pip_timeout, venv=venv)
+        if not exe:
+            exe = self.python()
+            venv = self.venv if self.active else None
+        return self._exec([exe, *rest], command, self.run_timeout, venv=venv)
+
+
+def python_versions() -> Dict[str, str]:
+    """Installed Pythons: "3.11" -> path. From SHEP's own Python, the Windows py launcher, pythonX.Y on
+    PATH, and Pythons uv has fetched."""
+    global _VERSIONS
+    if _VERSIONS is not None:
+        return _VERSIONS
+    found: Dict[str, str] = {f"{sys.version_info[0]}.{sys.version_info[1]}": sys.executable}
+
+    def ask(argv: List[str]) -> str:
+        try:
+            return subprocess.run(argv, capture_output=True, timeout=20, stdin=subprocess.DEVNULL,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    if os.name == "nt" and shutil.which("py"):
+        for line in ask(["py", "-0p"]).splitlines():          #  -V:3.11 *   C:\...\python.exe
+            m = (re.search(r"-V:(\d+\.\d+)\S*\s+\*?\s*(\S.*python\w*\.exe)", line, re.I) or
+                 re.search(r"^\s*-(\d+\.\d+)(?:-\d+)?\s+\*?\s*(\S.*python\w*\.exe)", line, re.I))
+            if m:
+                found.setdefault(m.group(1), m.group(2).strip())
+    for minor in range(8, 15):
+        exe = shutil.which(f"python3.{minor}")
+        if exe:
+            found.setdefault(f"3.{minor}", exe)
+    uv = find_uv(install=False)
+    if uv:
+        for line in ask([uv, "python", "list", "--only-installed"]).splitlines():
+            m = re.match(r"\S*?-(\d+\.\d+)\.\d+\S*\s+(.+?)(?:\s+->.*)?$", line.strip())
+            if m and os.path.exists(m.group(2).strip()):
+                found.setdefault(m.group(1), m.group(2).strip())
+    _VERSIONS = dict(sorted(found.items(), key=lambda kv: [int(x) for x in kv[0].split(".")]))
+    return _VERSIONS
+
+
+_VERSIONS: Optional[Dict[str, str]] = None
+
+
+def tools_dir() -> Path:
+    return Path(os.environ.get("SHEP_HOME") or Path.home() / ".shep") / "tools"
+
+
+def find_uv(install: bool = False) -> str:
+    """uv, the tool that fetches Python versions. On PATH, or in SHEP's own tools venv
+    (~/.shep/tools/uv), which is made and filled with `pip install uv` when needed."""
+    global _VERSIONS
+    on_path = shutil.which("uv")
+    if on_path:
+        return on_path
+    venv = tools_dir() / "uv"
+    exe = venv / ("Scripts/uv.exe" if os.name == "nt" else "bin/uv")
+    if exe.exists():
+        return str(exe)
+    if not install:
+        return ""
+    try:
+        subprocess.run([sys.executable, "-m", "venv", str(venv)], capture_output=True, timeout=300, check=True)
+        py = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        subprocess.run([str(py), "-m", "pip", "install", "--quiet", "uv"], capture_output=True, timeout=600,
+                       check=True)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    _VERSIONS = None                    # uv may know more Pythons now
+    return str(exe) if exe.exists() else ""
 
 
 def workspaces_root(home: Optional[Path] = None) -> Path:
@@ -285,4 +577,4 @@ def clean_workspaces(root: Path, days: float, now: Optional[float] = None) -> Li
     return removed
 
 
-__all__ = ["Workspace", "RunResult", "enabled", "workspaces_root", "clean_workspaces", "trim"]
+__all__ = ["Workspace", "RunResult", "enabled", "python_versions", "find_uv", "workspaces_root", "clean_workspaces", "trim"]

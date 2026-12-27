@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 STEPS = {"low": 10, "medium": 18, "high": 28, "extra": 40}
 MAX_OUT_FILES, MAX_OUT_FILE, MAX_OUT_TOTAL = 40, 50_000_000, 200_000_000
 
-ACTIONS = ["write_file", "run", "read_file", "list_files", "finish"]
+ACTIONS = ["write_file", "run", "read_file", "list_files", "download", "search_web", "read_url", "finish"]
 ACTION_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -30,6 +30,8 @@ ACTION_SCHEMA: Dict[str, Any] = {
         "content": {"type": "string"},
         "command": {"type": "string"},
         "answer": {"type": "string"},
+        "url": {"type": "string"},
+        "query": {"type": "string"},
     },
     "required": ["action"],
 }
@@ -42,14 +44,28 @@ Reply with ONE JSON object per turn, choosing one action:
   {{"thought": "...", "action": "run", "command": "python plot.py"}}
   {{"thought": "...", "action": "read_file", "path": "data.csv"}}
   {{"thought": "...", "action": "list_files"}}
+  {{"thought": "...", "action": "download", "url": "https://github.com/owner/repo", "path": "repo"}}
+      (a GitHub repo comes as its files in that folder; a .zip is unpacked; anything else is saved)
+  {{"thought": "...", "action": "search_web", "query": "tensorflow supported python versions"}}
+  {{"thought": "...", "action": "read_url", "url": "https://..."}}   (a web page as text)
   {{"thought": "...", "action": "finish", "answer": "<your reply to the user, in Markdown>"}}
 
 Commands you can run (one at a time, no pipes, '&&' or redirects):
-  python <script.py> [args]    python -c "..."    python -m <module>
-  pip install <packages>       (goes into the project's venv, made automatically; it can already see
-                                 numpy and other packages SHEP has)
-  python -m venv .venv         pytest [args]
+  python <script.py> [args]    python -c "..."    python -m <module>    pytest [args]
+  pip install <packages>       (into the active venv; .venv is made the first time)
+  python -m venv NAME --python 3.11    a venv with that Python version (fetched if not installed);
+                                        it becomes the active one. Add --clear to remake one.
+  use NAME                     switch the active venv          venvs    list venvs and Python versions
+  python3.11 ... / NAME/Scripts/python ...    run with a particular Python or venv
 Nothing else runs (no ls, cd, git, npm). Paths are relative to the project folder.
+
+Environments:
+- Venvs start empty (they don't see SHEP's packages), so install what the project needs.
+- "No matching distribution found" or "requires-python" usually means the package doesn't support
+  this Python version: check which versions it supports (search_web), then make a venv with one, e.g.
+  python -m venv tf-py311 --python 3.11, and install there.
+- Dependency conflicts: start a fresh venv for the project instead of forcing versions back and forth.
+- A repo with requirements.txt or pyproject.toml: download it, read its README, install what it needs.
 
 How to work:
 - Write a script with write_file, then run it. Keep scripts complete: write the whole file each time.
@@ -215,6 +231,31 @@ def check_prompt(r: "Researcher", ws: Workspace, before: Dict[str, Tuple[int, fl
             "finish, and quote the real numbers from the output in your answer.")
 
 
+def error_hint(run: RunResult, ws: Workspace) -> str:
+    """A nudge for errors small models go round in circles on."""
+    if run.ok or run.refused:
+        return ""
+    out = run.output
+    import sys as _sys
+    active = ws.venvs().get(ws.active)
+    ver = ws.venv_version(active) if active else f"{_sys.version_info[0]}.{_sys.version_info[1]}"
+    if re.search(r"No matching distribution found|requires-python|Requires-Python|"
+                 r"is not a supported wheel|Could not find a version that satisfies", out):
+        return (f"this venv runs Python {ver}. The package probably has no release for that version. Find which "
+                "Python versions it supports (search_web), then make a venv with one, e.g. "
+                "`python -m venv py311 --python 3.11`, and install there.")
+    if re.search(r"ResolutionImpossible|conflicting dependencies|dependency conflicts|incompatible", out, re.I):
+        return ("the packages in this venv conflict. Make a fresh venv just for this project "
+                "(`python -m venv proj --python X.Y`) and install only what it needs.")
+    if re.search(r"Microsoft Visual C\+\+|error: command 'cl.exe'|Failed building wheel|subprocess-exited-with-error", out):
+        return (f"pip tried to compile the package from source, which needs build tools. Use a Python version "
+                f"it ships ready-made wheels for (this venv is {ver}), or an older release of the package.")
+    m = re.search(r"ModuleNotFoundError: No module named '([\w.]+)'", out)
+    if m:
+        return f"install it into the active venv: `pip install {m.group(1).split('.')[0]}` (the pip name can differ)."
+    return ""
+
+
 def describe_action(step: Dict[str, Any]) -> str:
     a = step.get("action")
     if a == "write_file":
@@ -223,6 +264,12 @@ def describe_action(step: Dict[str, Any]) -> str:
         return f"$ {step.get('command')}"
     if a == "read_file":
         return f"reading {step.get('path')}"
+    if a == "download":
+        return f"downloading {step.get('url')}"
+    if a == "search_web":
+        return f"searching the web: {step.get('query')}"
+    if a == "read_url":
+        return f"reading {step.get('url')}"
     return str(a)
 
 
@@ -334,6 +381,28 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
                 result = f"Couldn't read: {e}"
         elif action == "list_files":
             result = ws.listing()
+        elif action == "download":
+            url = str(step.get("url") or "").strip()
+            try:
+                result = ws.download(url, str(step.get("path") or ""))
+                result += "\n" + ws.listing(40)
+            except Exception as e:
+                result = f"Couldn't download {url}: {type(e).__name__}: {e}"
+        elif action == "search_web":
+            q = str(step.get("query") or "").strip()
+            try:
+                hits = r.search.search(q, 6)
+                result = "\n\n".join(f"{h.title}\n{h.url}\n{h.snippet}" for h in hits) or "no results"
+            except Exception as e:
+                result = f"search failed: {e}"
+        elif action == "read_url":
+            url = str(step.get("url") or "").strip()
+            try:
+                page = r.fetcher.fetch(url)
+                result = (f"{page.title}\n\n{trim(page.text, 7000)}" if page.text else
+                          f"Couldn't read {url}: {page.error or 'no text'}")
+            except Exception as e:
+                result = f"Couldn't read {url}: {e}"
         else:
             command = str(step.get("command") or "").strip()
             run = ws.run(command)
@@ -351,11 +420,15 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
                 if src and src.count("\n") <= 1 and len(src) > 200:
                     result += (f"\n\n{target} is a single line of {len(src):,} characters: its line breaks are "
                                "probably literal \\n. Write the file again with real line breaks.")
-            key = command + "\n" + run.output[-300:]
+            hint = error_hint(run, ws)
+            if hint:
+                result += "\n\nHint: " + hint
+            key = " ".join(command.split())
             seen[key] = seen.get(key, 0) + 1
-            if seen[key] >= 3:
-                result += ("\n\nYou've run this three times with the same result. Change something, or finish "
-                           "and explain what's blocking.")
+            if seen[key] >= 3 and not run.ok:
+                result += (f"\n\nYou've tried `{key}` {seen[key]} times. Don't run it again: change approach "
+                           "(another Python version in a new venv, other package versions, or a different "
+                           "library), or finish and explain what's blocking.")
         left = steps - i - 1
         note = f"\n\n({left} step{'s' if left != 1 else ''} left.)" if left <= 3 else ""
         messages.append({"role": "user", "content": "Result:\n" + trim(result, 8000) + note})
