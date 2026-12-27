@@ -57,6 +57,11 @@ How to work:
   once (\\n), not twice.
 - Plots: use matplotlib and save them, e.g. plt.savefig("results.png", dpi=150, bbox_inches="tight").
   Never call plt.show(). Saved pictures are shown to the user automatically.
+- You can't see pictures, only printed output. So every script must PRINT what it computes: the key
+  numbers (e.g. the best and average fitness every 10 generations, the final best solution, its value
+  and whether it fits the limits). That's how you check the code works.
+- Questions about the code or results ("why does X go down?"): investigate. Read the code, print the
+  values you need, find the cause, then answer with that evidence. If it's a bug, fix it and rerun.
 - 3D models: write STL files (numpy-stl, trimesh, or plain binary STL from numpy). They're shown in a
   3D viewer automatically.
 - If a command fails, read the error, fix the cause (change the file, or pip install the missing
@@ -159,6 +164,57 @@ def current_code(ws: Workspace, limit: int = 14_000) -> str:
 WANTS_IMAGE = re.compile(r"\b(show|see|view|display|plot|graph|chart|picture|image)\b", re.I)
 
 
+PLOT_SYSTEM = ("You describe plots made by a program, precisely and only from what you see: the title, each axis "
+               "label and its range, each line or series (its legend name) and how it changes (rises, falls, flat, "
+               "noisy, jumps), and its values at the start and the end. Say if anything looks odd, such as a "
+               "'best' value that gets worse, a line stuck flat, or an empty plot. No guessing about what it "
+               "should show.")
+
+
+def look_at_plot(r: "Researcher", ws: Workspace, before: Dict[str, Tuple[int, float]]) -> str:
+    """Have the vision model describe the newest picture this message made (the coder can't see it)."""
+    vision = r.config.vision_model
+    if not vision:
+        return ""
+    now = ws.files()
+    new = sorted((p for p, st in now.items() if p.lower().endswith((".png", ".jpg", ".jpeg"))
+                  and (p not in before or before[p] != st)), key=lambda p: -now[p][1])
+    if not new:
+        return ""
+    data = (ws.root / new[0]).read_bytes()
+    r.trace.log("look", f"looking at {new[0]} with {vision}")
+    try:
+        desc = r._ask("look", str(vision), PLOT_SYSTEM, f"Describe this plot ({new[0]}).", temperature=0.1,
+                      think=False, images=[data], max_tokens=900).strip()
+    except Exception as e:                       # a vision hiccup shouldn't sink the run
+        r.trace.log("look", f"couldn't look at {new[0]}: {e}")
+        return ""
+    if desc:
+        r.trace.log("look", f"{new[0]}: {desc[:160]}")
+        return f"What {new[0]} shows (described by a vision model):\n{desc}"
+    return ""
+
+
+def check_prompt(r: "Researcher", ws: Workspace, before: Dict[str, Tuple[int, float]], original: str) -> str:
+    last = next((x for x in reversed(ws.log) if not x.refused and x.command.split()[:1] in
+                 (["python"], ["py"], ["python3"], ["pytest"])), None)
+    tail = "\n".join((last.output if last else "").splitlines()[-40:]).strip()
+    shown = (f"The output of the last run (`{last.command if last else ''}`):\n```\n{tail[:5000]}\n```" if tail else
+             "Your last run printed NOTHING, so there's nothing to check yet: make the script print the key "
+             "numbers, then rerun it.")
+    plot = look_at_plot(r, ws, before)
+    return ("Before you finish, check your work.\n\n"
+            f"The request: {original}\n\n{shown}\n\n" + (plot + "\n\n" if plot else "") +
+            "Check:\n"
+            "1. Does the code do EVERY part of the request? Name each part and where the code does it.\n"
+            "2. Do the numbers make sense? Look for anything wrong: a best-so-far value that gets worse, values "
+            "that never change, totals over a limit, NaN, errors or warnings, a plot that doesn't match the "
+            "printed numbers.\n"
+            "3. If the user asked a question, does your answer explain it with these numbers?\n"
+            "If anything is wrong or unchecked, fix the code (or add prints) and rerun. If it's all right, "
+            "finish, and quote the real numbers from the output in your answer.")
+
+
 def describe_action(step: Dict[str, Any]) -> str:
     a = step.get("action")
     if a == "write_file":
@@ -200,7 +256,8 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             + (f"Their current contents:\n{code}\n\n" if code else "")
             + (f"Just attached (now in the folder): {', '.join(put)}\n\n" if put else "")
             + f"THE USER'S NEW REQUEST, which is what to do now:\n{original}\n\n"
-            "Make the changes it asks for, run the code, and base your answer only on the output of the runs you "
+            "If it asks for a change, make it and run the code. If it's a question, investigate (read the code, "
+            "print the numbers) and answer it with evidence. Base your answer only on the output of the runs you "
             "do now.")
     messages: List[Dict[str, Any]] = [{"role": "system", "content": system}, {"role": "user", "content": task}]
     model = c.model_for("writer")
@@ -214,6 +271,9 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
     bad_json = 0
     stale: List[str] = []           # scripts changed since they last ran
     pushed_back = 0
+    checks = 0                      # "check your work" steps so far
+    changed_since_check = True      # code changed since the last check (a re-check is worth it)
+    max_checks = {"low": 0, "medium": 1}.get(c.effort, 2)
     for i in range(steps):
         resp = r.llm.chat(model, _clip_history(messages, budget), temperature=0.2, schema=ACTION_SCHEMA,
                           think=False, **opts)
@@ -245,6 +305,12 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
                 r.trace.log("code", "not finished yet: " + why.split(".")[0].lower())
                 messages.append({"role": "user", "content": why})
                 continue
+            if ran_ok and checks < max_checks and changed_since_check:
+                checks += 1
+                changed_since_check = False
+                r.trace.log("code", "checking the results before answering")
+                messages.append({"role": "user", "content": check_prompt(r, ws, before, original)})
+                continue
             answer = str(step.get("answer") or "").strip()
             break
         if action == "write_file":
@@ -254,6 +320,7 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
                 result = ws.write(path, content)
                 if path.lower().endswith(".py"):
                     stale.append(path)
+                    changed_since_check = True
                 for n in notes:
                     result += f"\nNote: {n}."
                     r.trace.log("code", n)

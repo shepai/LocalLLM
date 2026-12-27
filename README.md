@@ -228,6 +228,13 @@ problem (or `pip install`s the missing package) and runs it again, up to 10–40
 effort. Plots and pictures it saves show in the chat, STLs in the 3D viewer, and every new or changed
 file is in the download zip.
 
+- **Checking its work:** scripts must print their key numbers (the model can't see plots). Before
+  answering, SHEP shows the model the request, the last output and, if it drew a plot, a description
+  of the plot from the vision model, and asks it to check every part of the request was done and the
+  numbers make sense (e.g. a best-so-far value that gets worse). It fixes and reruns if not. Medium
+  effort checks once, high and extra re-check after fixes, low skips it. Describing a plot swaps the
+  vision model onto the GPU, which adds a little time. Questions like "why does the fitness go down?"
+  are investigated (read the code, print the values) rather than just rerun.
 - **Where:** each web chat gets its own project folder, `~/.shep/workspaces/<chat>`, so a follow-up
   ("now add a legend") carries on with the same files. It's deleted with the chat, or after 30 days
   untouched (`--keep-days`). In the terminal: `shep -w myfolder "..."`.

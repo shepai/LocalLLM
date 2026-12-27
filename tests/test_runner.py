@@ -242,3 +242,69 @@ def test_coding_follow_ups_stay_in_the_project(tmp_path):
     assert not r._wants_run("explain list comprehensions")          # a venv alone isn't a project
     (ws / "knapsack_ga.py").write_text("print(1)")
     assert r._wants_run("Have a larger genotype")                   # the folder has code: keep working there
+
+
+GA_BUGGY = """import random
+random.seed(1)
+best = [10 - g * 0.5 + random.random() for g in range(10)]   # no elitism: the best gets worse
+for g in range(0, 10, 3):
+    print(f"gen {g}: best {best[g]:.2f}")
+"""
+GA_FIXED = GA_BUGGY.replace("10 - g * 0.5", "5 + g * 0.5")
+
+
+class CheckingLLM(CoderLLM):
+    """Writes a GA whose best fitness falls, is asked to check, spots it, fixes it."""
+
+    def __init__(self):
+        super().__init__()
+        self.looked = []
+
+    def chat(self, model, messages, *, temperature=0.7, schema=None, think=None, **kw):
+        system = messages[0]["content"]
+        if "You describe plots" in system:
+            self.looked.append(model)
+            return ChatResponse("A line falling from 10 to 5: the best fitness gets worse.")
+        if "Reply with ONE JSON object per turn" not in system:
+            return super().chat(model, messages, temperature=temperature, schema=schema, think=think)
+        last = messages[-1]["content"]
+        self.steps.append(last)
+        if "Before you finish, check your work." in last:
+            assert "gen 9: best" in last and "best-so-far value that gets worse" in last
+            return ChatResponse(json.dumps({"action": "write_file", "path": "ga.py", "content": GA_FIXED}))
+        if last.startswith("Result:\nwrote ga.py") and "5 + g" not in json.dumps(messages[-2]):
+            return ChatResponse(json.dumps({"action": "run", "command": "python ga.py"}))
+        if last.startswith("Result:\nwrote ga.py"):
+            return ChatResponse(json.dumps({"action": "run", "command": "python ga.py"}))
+        if last.startswith("Result:\n$ python ga.py"):
+            return ChatResponse(json.dumps({"action": "finish", "answer": "Done: the best fitness rises to 9.5."}))
+        return ChatResponse(json.dumps({"action": "write_file", "path": "ga.py", "content": GA_BUGGY}))
+
+
+def test_it_checks_the_output_before_answering_and_fixes_what_is_wrong(tmp_path):
+    llm = CheckingLLM()
+    res = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "write a GA and run it", mode="code", effort="medium", workspace=tmp_path / "ws")
+    assert sum("Before you finish, check your work." in s for s in llm.steps) == 1
+    out = res.answer.split("**Output of the last run**")[1]
+    assert "gen 9: best 9." in out                                   # the fixed version is what's reported
+    assert (tmp_path / "ws" / "ga.py").read_text() == GA_FIXED
+
+
+def test_check_prompt_asks_for_prints_and_describes_the_plot(tmp_path):
+    from ponder.agent import Researcher
+    from ponder.coder import check_prompt
+    ws = Workspace(tmp_path / "ws")
+    before = ws.files()
+    ws.write("quiet.py", "x = 1\n")
+    ws.run("python quiet.py")
+    llm = CheckingLLM()
+    cfg = Config(vision_model="qwen3-vl:8b")
+    r = Researcher(cfg, llm=llm, search=FakeSearch(), fetcher=FakeFetcher())
+    from ponder.scratchpad import Trace
+    r.trace = Trace(None)
+    assert "printed NOTHING" in check_prompt(r, ws, before, "do it")
+    ws.write("p.py", PLOT)
+    ws.run("python p.py")
+    text = check_prompt(r, ws, before, "plot it")
+    assert llm.looked == ["qwen3-vl:8b"] and "the best fitness gets worse" in text and "peak 1.0" in text
