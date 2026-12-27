@@ -196,8 +196,14 @@ def _check(cfg: Config) -> int:
     scad = find_openscad()
     print(f"openscad {scad or 'not found — install it from https://openscad.org for 3D design mode'}")
     from .mesh import PythonMesh
-    print("python   " + ("manifold3d found: 3D design can write Python and edit STL files" if PythonMesh().available
-                         else "manifold3d not found — for Python designs and STL editing: pip install manifold3d numpy"))
+    pm = PythonMesh()
+    print("python   " + ("manifold3d found: 3D design can write Python and edit STL files" if pm.available and pm.has_manifold
+                         else "numpy only: STL edits work on raw triangles; for solids and booleans: pip install manifold3d"
+                         if pm.available else "numpy/manifold3d not found — for Python designs and STL editing: "
+                         "pip install manifold3d numpy"))
+    from .models_online import thingiverse_token
+    print("models   " + ("Thingiverse token set: SHEP searches Thingiverse, then the web" if thingiverse_token()
+                         else "searches the web for pages with STL files (set SHEP_THINGIVERSE_TOKEN to add Thingiverse)"))
     return 0
 
 

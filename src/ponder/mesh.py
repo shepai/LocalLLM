@@ -296,10 +296,14 @@ class PythonMesh:
 
     @property
     def available(self) -> bool:
-        """True when numpy and manifold3d are installed (pip install "ponder-llm[mesh]")."""
+        """True when scripts can run: numpy at least. manifold3d adds solids and booleans."""
         if self._available is None:
-            self._available = all(importlib.util.find_spec(m) is not None for m in ("numpy", "manifold3d"))
+            self._available = importlib.util.find_spec("numpy") is not None
         return self._available
+
+    @property
+    def has_manifold(self) -> bool:
+        return importlib.util.find_spec("manifold3d") is not None
 
     @property
     def can_render(self) -> bool:

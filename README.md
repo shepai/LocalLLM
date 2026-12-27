@@ -167,6 +167,28 @@ The Python helpers have the same three (`silhouette`, `loft`, `wheel_set`). They
 `src/ponder/cad_shapes/shep_shapes.scad`. The final `.scad` includes copies of the modules it
 uses, so it opens in OpenSCAD on its own.
 
+**Existing models from the web.** Ask "find an existing Toyota Hilux model online" or paste a
+link (a `.stl` or `.zip` file, a GitHub file or folder, or a model page) and SHEP downloads the STLs
+instead of designing from scratch. This works from chat mode too, when the conversation is about
+3D models. It searches:
+
+1. the link you gave, if any;
+2. Thingiverse, if you set an app token: `setx SHEP_THINGIVERSE_TOKEN "your-token"` (Windows) or
+   `export SHEP_THINGIVERSE_TOKEN=...`, then restart SHEP. You get a token by creating an app at
+   thingiverse.com/apps/create;
+3. the web, for pages that link STL files directly (GitHub repositories, project pages, ...).
+
+Up to 3 models (5 on extra effort) come back with preview renders, the 3D viewer (buttons switch
+between files), the STLs, and `models/SOURCES.md` with each model's page, author and licence. Check
+the licence before you share or sell prints. Zips are unpacked (STLs only), and files over 100 MB
+are skipped. Sites that need a login, such as Printables or Cults3D downloads, often don't hand
+files to scripts: download those yourself and attach them.
+
+**Editing what it found (or made).** Just say what to change in the same chat: "make it 20% bigger",
+"cut a 5 mm hole through the middle", "scale model 2 by half". SHEP attaches the last answer's STLs
+for you and writes a Python script that edits them, so you get the script, the new STL and renders.
+Editing raw triangles needs only numpy; booleans like holes need `pip install manifold3d`.
+
 You see the renders and a 3D view you can rotate (web page) or the renders and an "Open the STL"
 link (desktop app). To edit an existing design, attach your `.scad`. Other `.scad` files you attach
 are available to `use`/`include`.

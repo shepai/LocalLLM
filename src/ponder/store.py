@@ -16,7 +16,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from .config import EFFORTS
 from .files import BINARY_EXT, OutputFile, safe_relpath
@@ -206,6 +206,26 @@ class ChatStore:
     def outputs_path(self, oid: str) -> Optional[Path]:
         """The folder an answer's files are in (None once they've been cleared out)."""
         return self.content.find(oid)
+
+    def previous_models(self, chat: Dict[str, Any], question: str, limit: int = 3) -> List[Tuple[str, bytes]]:
+        """STL files from the latest answer in this chat that has any, for a follow-up like
+        "make it 20% bigger" or "cut a hole in model 2". "model N" picks that downloaded model."""
+        for msg in reversed(chat.get("messages") or []):
+            fid = msg.get("files_id")
+            if msg.get("role") != "assistant" or not fid:
+                continue
+            stls = [f for f in self.load_outputs(fid) or [] if f.path.lower().endswith(".stl") and f.data]
+            if not stls:
+                continue
+            m = re.search(r"\b(?:model|number|no\.?|#)\s*(\d+)\b", question.lower())
+            if m:
+                pick = [f for f in stls if f.path.startswith(f"models/{m.group(1)}_")]
+                stls = pick or stls
+            elif any(f.path.startswith("models/") for f in stls):
+                first = stls[0].path.split("/")[1]
+                stls = [f for f in stls if f.path.split("/")[1] == first]
+            return [(f.path.rsplit("/", 1)[-1], f.data or b"") for f in stls[:limit]]
+        return []
 
     def load_outputs(self, oid: str) -> Optional[List[OutputFile]]:
         if not _ID.match(oid or ""):

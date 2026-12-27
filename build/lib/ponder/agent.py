@@ -1,0 +1,906 @@
+"""The research loop.
+
+    route -> plan -> [search -> fetch & distil -> draft xN -> judge -> solved?] -> write
+                       ^------------------- follow-up queries ------------------'
+
+Attached files (files=...) are given to every stage that answers, and cited like web sources.
+With output=True the model may write files, which come back in Result.files.
+"""
+from __future__ import annotations
+
+import base64
+import datetime as _dt
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+from . import prompts as P
+from .config import Config, DrafterSpec
+from .fetch import Fetcher, Page
+from .files import InputFile, OutputFile, describe_inputs, parse_file_blocks, write_outputs
+from .llm import LLM, OllamaClient
+from .persona import Persona
+from .modes import Mode
+from .scratchpad import EventHandler, Note, Scratchpad, Trace, render_notes
+from .search import SearchBackend, SearchResult, make_search
+from .stream import LiveAnswer, TokenHandler, strip_reasoning
+from .text import bm25_scores, chunk_text, cosine, parse_json, top_k
+
+
+# --- results ---------------------------------------------------------------------
+@dataclass
+class Source:
+    number: int
+    title: str
+    url: str
+    kind: str = "web"     # "web", "paper" or "file" (an attached file; title is its path)
+    meta: Dict[str, Any] = field(default_factory=dict)   # paper metadata (authors, year, DOI...)
+
+
+@dataclass
+class Draft:
+    role: str
+    model: str
+    text: str
+
+
+@dataclass
+class Result:
+    question: str
+    answer: str
+    mode: str
+    sources: List[Source] = field(default_factory=list)
+    rounds: int = 0
+    notes: List[Note] = field(default_factory=list)
+    drafts: List[Draft] = field(default_factory=list)
+    review: Dict[str, Any] = field(default_factory=dict)
+    trace: Optional[Trace] = None
+    effort: str = ""
+    elapsed: float = 0.0          # seconds
+    files: List[OutputFile] = field(default_factory=list)      # files the model wrote
+    inputs: List[str] = field(default_factory=list)            # paths of attached files
+    file_problems: List[str] = field(default_factory=list)     # e.g. refused unsafe paths
+    chat_mode: str = ""                                        # the chat mode it ran in
+
+    @property
+    def bibtex(self) -> str:
+        """BibTeX for every cited paper (research mode)."""
+        from .papers import to_bibtex
+        return to_bibtex([s.meta for s in self.sources if s.kind == "paper" and s.meta])
+
+    def save_files(self, folder: str, force: bool = False) -> List[str]:
+        """Write the output files under `folder` (never outside it). Returns the paths written."""
+        return [str(p) for p in write_outputs(self.files, folder, force=force)]
+
+    def timing(self) -> str:
+        m, s = divmod(int(round(self.elapsed)), 60)
+        took = f"{m}m {s:02d}s" if m else f"{s}s"
+        return f"{self.effort} effort · {took}" if self.effort else took
+
+    def format(self) -> str:
+        """Answer followed by a numbered source list."""
+        if not self.sources:
+            return self.answer
+        return self.answer + "\n\n" + self.sources_text()
+
+    def sources_text(self) -> str:
+        if not self.sources:
+            return ""
+        lines = ["Sources:"]
+        for s in self.sources:
+            if s.kind == "file":
+                lines.append(f"[{s.number}] {s.title} (attached file)")
+            else:
+                lines.append(f"[{s.number}] {s.title} — {s.url}" if s.title else f"[{s.number}] {s.url}")
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.format()
+
+    def to_dict(self) -> Dict[str, Any]:
+        """JSON-friendly summary (used by the web server)."""
+        return {
+            "question": self.question,
+            "answer": self.answer,
+            "mode": self.mode,
+            "rounds": self.rounds,
+            "sources": [{"number": s.number, "title": s.title, "url": s.url, "kind": s.kind}
+                        for s in self.sources],
+            "review": self.review,
+            "effort": self.effort,
+            "elapsed": round(self.elapsed, 1),
+            "inputs": self.inputs,
+            "files": [{"path": f.path, "size": f.size, "kind": f.kind,
+                       **({"preview": f.content[:20000]} if not f.is_binary else {})} for f in self.files],
+            "file_problems": self.file_problems,
+            "chat_mode": self.chat_mode,
+            "bibtex": self.bibtex,
+        }
+
+
+@dataclass
+class _Hit:
+    result: SearchResult
+    query: str
+    subquestion: str
+
+
+# --- helpers ---------------------------------------------------------------------
+_CITE = re.compile(r"\[([NF]\d+(?:\s*,\s*[NF]\d+)*)\]")
+
+
+def renumber_citations(text: str, notes: List[Note],
+                       files: Optional[List[InputFile]] = None) -> Tuple[str, List[Source]]:
+    """Turn note and file citations ([N3, F1]) into numbered source citations ([1, 2])."""
+    by_id: Dict[str, Tuple[str, Source]] = {}
+    for n in notes:
+        by_id[n.id] = (n.url, Source(0, n.title, n.url, "paper" if n.meta else "web", n.meta))
+    for f in files or []:
+        by_id[f.id] = ("file:" + f.path, Source(0, f.path, "", "file"))
+    key_num: Dict[str, int] = {}
+    sources: List[Source] = []
+
+    def repl(m: "re.Match[str]") -> str:
+        nums: List[int] = []
+        for cid in re.split(r"\s*,\s*", m.group(1)):
+            if cid not in by_id:
+                continue
+            key, src = by_id[cid]
+            if key not in key_num:
+                key_num[key] = len(sources) + 1
+                sources.append(Source(key_num[key], src.title, src.url, src.kind, src.meta))
+            if key_num[key] not in nums:
+                nums.append(key_num[key])
+        return "[" + ", ".join(map(str, nums)) + "]" if nums else ""
+
+    return _CITE.sub(repl, text), sources
+
+
+def _strip_think_tags(text: str) -> str:
+    # Some models put their reasoning in the reply itself; see stream.strip_reasoning.
+    return strip_reasoning(text)
+
+
+Message = Dict[str, str]
+
+
+def clean_history(history: Optional[List[Message]], max_messages: int, max_chars: int) -> List[Message]:
+    """Keep the last few user/assistant messages, trimmed, in Ollama's chat format."""
+    out: List[Message] = []
+    recent = list(history or [])[-max_messages:] if max_messages > 0 else []
+    for m in recent:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        content = str(m.get("content", "")).strip()
+        if role in ("user", "assistant") and content:
+            if len(content) > max_chars:
+                content = content[:max_chars] + " …"
+            out.append({"role": role, "content": content})
+    return out
+
+
+def render_history(history: List[Message], name: str = "Assistant") -> str:
+    who = {"user": "User", "assistant": name}
+    return "\n".join(f"{who[m['role']]}: {m['content']}" for m in history)
+
+
+# --- the agent -------------------------------------------------------------------
+class Researcher:
+    def __init__(
+        self,
+        config: Optional[Config] = None,
+        *,
+        llm: Optional[LLM] = None,
+        search: Optional[SearchBackend] = None,
+        fetcher: Optional[Fetcher] = None,
+        persona: Optional[Persona] = None,
+        on_event: Optional[EventHandler] = None,
+        mode: Optional[Mode] = None,
+        papers: Optional[SearchBackend] = None,
+        openscad: Any = None,
+        on_token: Optional[TokenHandler] = None,
+    ):
+        self.config = config or Config()
+        c = self.config
+        self.persona = persona or Persona.load(c.persona_path)
+        self.mode = mode                  # chat mode (prompt, tools); None = plain assistant
+        self._papers = papers             # paper search for research mode (created lazily)
+        self._openscad = openscad         # OpenSCAD runner for 3D design mode (created lazily)
+        self.on_token = on_token          # on_token(text, reset): the final answer as it's written
+        self.llm = llm or OllamaClient(
+            c.ollama_url, timeout=c.request_timeout, num_ctx=c.num_ctx, keep_alive=c.keep_alive
+        )
+        self._search = search  # created lazily so direct-mode runs need no search package
+        self.fetcher = fetcher or Fetcher(c.fetch_timeout, c.max_page_bytes, c.user_agent)
+        self.on_event = on_event
+        self.files: List[InputFile] = []
+        self.output = False
+        self._files_ctx: Optional[str] = None
+        self._original = ""
+
+    def _uses(self, tool: str) -> bool:
+        return bool(self.mode and self.mode.uses(tool))
+
+    @property
+    def search(self) -> SearchBackend:
+        if self._uses("papers") and not getattr(self, "_mixed", None):
+            from .papers import MixedSearch, PaperSearch
+            c = self.config
+            web = self._search
+            factory = None if web is not None or not self._uses("web") else (
+                lambda: make_search(c.search_backend, c.searxng_url, c.fetch_timeout))
+            self._mixed = MixedSearch(self._papers or PaperSearch(), web if self._uses("web") else None, factory)
+        if getattr(self, "_mixed", None):
+            return self._mixed
+        if self._search is None:
+            c = self.config
+            self._search = make_search(c.search_backend, c.searxng_url, c.fetch_timeout)
+        return self._search
+
+    @property
+    def openscad(self) -> Any:
+        if self._openscad is None:
+            from .cad import OpenSCAD
+            self._openscad = OpenSCAD()
+        return self._openscad
+
+    # ----- LLM wrappers ----------------------------------------------------------
+    def _today(self) -> str:
+        return _dt.date.today().isoformat()
+
+    def _llm_options(self) -> Dict[str, Any]:
+        return {"num_ctx": self.config.num_ctx} if getattr(self.llm, "supports_options", False) else {}
+
+    def _ask(self, stage: str, model: str, system: str, user: str, *, temperature: float = 0.6,
+             think: Optional[bool] = None, history: Optional[List[Message]] = None,
+             stream: bool = False) -> str:
+        messages = [{"role": "system", "content": system}, *(history or []), {"role": "user", "content": user}]
+        live = None
+        extra = self._llm_options()
+        if stream and self.on_token and self.config.stream and getattr(self.llm, "supports_streaming", False):
+            emit = self.on_token
+            live = LiveAnswer(emit, lambda text: renumber_citations(text, self.pad.notes, self.files)[0])
+            said_thinking = [False]
+
+            def on_token(text: str, kind: str) -> None:
+                if kind == "thinking":
+                    if not said_thinking[0]:
+                        said_thinking[0] = True
+                        self.trace.log(stage, "thinking before it answers…")
+                    return
+                live.feed(text)
+            extra["on_token"] = on_token
+        resp = self.llm.chat(model, messages, temperature=temperature, think=think, **extra)
+        if live is not None:
+            live.finish()
+        text = _strip_think_tags(resp.content)
+        self.trace.log(stage, "", kind="llm", model=model, system=system, user=user,
+                       thinking=resp.thinking, output=text)
+        return text
+
+    def _ask_json(self, stage: str, model: str, system: str, user: str, schema: Dict[str, Any], *,
+                  temperature: float = 0.2, think: Optional[bool] = False,
+                  images: Optional[List[bytes]] = None) -> Dict[str, Any]:
+        first: Dict[str, Any] = {"role": "user", "content": user}
+        if images:
+            first["images"] = [base64.b64encode(b).decode() for b in images]
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": system}, first]
+        for attempt in range(2):
+            resp = self.llm.chat(model, messages, temperature=temperature, schema=schema, think=think,
+                                 **self._llm_options())
+            text = _strip_think_tags(resp.content)
+            data = parse_json(text)
+            self.trace.log(stage, "", kind="llm", model=model, system=system, user=user,
+                           thinking=resp.thinking, output=text, attempt=attempt)
+            if isinstance(data, dict):
+                return data
+            messages += [
+                {"role": "assistant", "content": text},
+                {"role": "user", "content": "That wasn't valid JSON. Reply with only the JSON object."},
+            ]
+        self.trace.log(stage, "model did not return valid JSON; using defaults")
+        return {}
+
+    # ----- stages ----------------------------------------------------------------
+    def route(self, question: str, history: Optional[List[Message]] = None) -> Tuple[str, str]:
+        """Return (mode, standalone question)."""
+        forced = self.config.force_mode if self.config.force_mode in ("direct", "research") else None
+        if forced and not history and not self.files and not self._uses("openscad"):
+            return forced, question  # nothing to resolve, skip the call
+        if history:
+            user = (f"Conversation so far:\n{render_history(history, self.persona.name)}\n\n"
+                    f"Latest message: {question}")
+        else:
+            user = f"Latest message: {question}"
+        if self.files:
+            user += f"\n\nThe user attached these files:\n{describe_inputs(self.files)}"
+        design = self._uses("openscad")
+        system = P.ROUTE_SYSTEM.format(today=self._today(), name=self.persona.name,
+                                       creator=self.persona.creator or "its creator")
+        schema = P.ROUTE_SCHEMA
+        if design:
+            system += "\n\n" + P.ROUTE_DESIGN_NOTE
+            schema = json.loads(json.dumps(P.ROUTE_SCHEMA))
+            schema["properties"]["mode"]["enum"] = ["design", "direct", "research"]
+        data = self._ask_json("route", self.config.model_for("fast"), system, user, schema)
+        allowed = ("design", "direct", "research") if design else ("direct", "research")
+        mode = forced or data.get("mode", "design" if design else "research")
+        mode = mode if mode in allowed else ("design" if design else "research")
+        standalone = str(data.get("standalone_question") or "").strip() or question
+        self.trace.log("route", f"{mode} — {data.get('reason', '')}".strip(" —"))
+        if standalone != question:
+            self.trace.log("route", f"read as: {standalone}")
+        return mode, standalone
+
+    def plan(self, question: str, gaps: Optional[List[str]] = None) -> List[Tuple[str, str]]:
+        """Return (subquestion, query) pairs, skipping queries already run."""
+        c = self.config
+        if gaps is None:
+            system = P.PLAN_SYSTEM.format(today=self._today(), max_queries=c.queries_per_round)
+            user = f"Question: {question}"
+        else:
+            system = P.FOLLOWUP_SYSTEM.format(today=self._today(), max_queries=c.queries_per_round)
+            done = "\n".join(f"- {q}" for q in sorted(self.pad.queries_done)) or "(none)"
+            missing = "\n".join(f"- {g}" for g in gaps)
+            user = f"Question: {question}\n\nStill missing:\n{missing}\n\nQueries already run:\n{done}"
+        if self.files:
+            user += ("\n\nThe user attached these files; search the web only for what they're "
+                     f"unlikely to cover:\n{describe_inputs(self.files)}")
+        data = self._ask_json("plan", c.model_for("fast"), system, user, P.PLAN_SCHEMA)
+
+        pairs: List[Tuple[str, str]] = []
+        seen = {q.lower().strip() for q in self.pad.queries_done}
+        for sq in data.get("subquestions", []) or []:
+            sub = str(sq.get("question", "")).strip() or question
+            for q in sq.get("queries", []) or []:
+                q = str(q).strip()
+                if q and q.lower() not in seen:
+                    seen.add(q.lower())
+                    pairs.append((sub, q))
+        if not pairs and gaps is None:
+            pairs = [(question, question)]  # fall back to searching the question itself
+        pairs = pairs[: c.queries_per_round]
+        self.trace.log("plan", f"{len(pairs)} queries: " + "; ".join(q for _, q in pairs))
+        return pairs
+
+    def run_searches(self, pairs: List[Tuple[str, str]]) -> List[_Hit]:
+        """Search each query, then pick pages round-robin across queries so each gets coverage."""
+        per_query: List[List[_Hit]] = []
+        for sub, q in pairs:
+            self.pad.queries_done.add(q)
+            try:
+                results = self.search.search(q, self.config.results_per_query)
+            except Exception as e:
+                self.trace.log("search", f"'{q}' failed: {e}")
+                results = []
+            self.trace.log("search", f"'{q}' → {len(results)} results",
+                           results=[r.url for r in results])
+            per_query.append([_Hit(r, q, sub) for r in results])
+
+        picked: List[_Hit] = []
+        urls = set(self.pad.urls_seen)
+        i = 0
+        while len(picked) < self.config.pages_per_round and any(i < len(h) for h in per_query):
+            for hits in per_query:
+                if i < len(hits) and hits[i].result.url not in urls:
+                    urls.add(hits[i].result.url)
+                    picked.append(hits[i])
+                    if len(picked) >= self.config.pages_per_round:
+                        break
+            i += 1
+        return picked
+
+    def _rank_chunks(self, query: str, chunks: List[str], k: int) -> List[str]:
+        if len(chunks) <= k:
+            return chunks
+        c = self.config
+        if c.embed_model:
+            try:
+                vecs = self.llm.embed(c.embed_model, [query] + chunks)
+                scores = [cosine(vecs[0], v) for v in vecs[1:]]
+                return [chunks[i] for i in top_k(scores, k)]
+            except Exception as e:
+                self.trace.log("distil", f"embedding failed, using keyword ranking: {e}")
+        return [chunks[i] for i in top_k(bm25_scores(query, chunks), k)]
+
+    def distil(self, question: str, hit: _Hit, page: Page, round_: int) -> List[Note]:
+        c = self.config
+        chunks = chunk_text(page.text, c.chunk_chars)
+        best = self._rank_chunks(f"{hit.subquestion} {question}", chunks, c.chunks_per_page)
+        excerpt = "\n\n...\n\n".join(best)
+        title = page.title or hit.result.title
+        user = (
+            f"Question: {question}\nSub-question: {hit.subquestion}\n\n"
+            f'<source title="{title}" url="{page.url}">\n{excerpt}\n</source>'
+        )
+        data = self._ask_json("distil", c.model_for("fast"), P.DISTIL_SYSTEM, user, P.DISTIL_SCHEMA)
+        facts = [str(f).strip() for f in data.get("facts", []) or [] if str(f).strip()]
+        return [self.pad.add_note(f, page.url, title, hit.subquestion, round_, hit.result.meta) for f in facts]
+
+    def excerpt_notes(self, question: str, hit: _Hit, page: Page, round_: int) -> List[Note]:
+        """Low effort: the page's most relevant excerpts become notes directly (no model call)."""
+        c = self.config
+        best = self._rank_chunks(f"{hit.subquestion} {question}", chunk_text(page.text, c.chunk_chars),
+                                 max(1, c.chunks_per_page - 1))
+        title = page.title or hit.result.title
+        return [self.pad.add_note(" ".join(ch.split())[:700], page.url, title, hit.subquestion, round_,
+                                  hit.result.meta) for ch in best if ch.strip()]
+
+    def gather(self, question: str, pairs: List[Tuple[str, str]], round_: int) -> List[Note]:
+        hits = self.run_searches(pairs)
+        if not hits:
+            return []
+        to_fetch = [h.result.url for h in hits if not h.result.content]
+        fetched = iter(self.fetcher.fetch_many(to_fetch, self.config.fetch_workers) if to_fetch else [])
+        pages = [Page(h.result.url, h.result.title, h.result.content) if h.result.content else next(fetched)
+                 for h in hits]
+        new_notes: List[Note] = []
+        for hit, page in zip(hits, pages):
+            self.pad.urls_seen.add(hit.result.url)
+            if not page.ok:
+                self.trace.log("fetch", f"skip {hit.result.url} ({page.error or 'empty'})")
+                continue
+            notes = self.distil(question, hit, page, round_) if self.config.distil_pages \
+                else self.excerpt_notes(question, hit, page, round_)
+            self.trace.log("distil", f"{len(notes)} note{'' if len(notes) == 1 else 's'} from {page.url}")
+            new_notes += notes
+        return new_notes
+
+    def _notes_for_prompt(self, question: str) -> List[Note]:
+        notes = self.pad.notes
+        k = self.config.max_notes_in_prompt
+        if len(notes) <= k:
+            return notes
+        idx = top_k(bm25_scores(question, [n.text for n in notes]), k)
+        return [notes[i] for i in idx]
+
+    # ----- attached files -----------------------------------------------------------
+    def files_block(self, question: str) -> str:
+        """Attached files for the prompt: whole if they fit the budget, else the most relevant
+        excerpts. Built once per run."""
+        if not self.files:
+            return ""
+        if self._files_ctx is not None:
+            return self._files_ctx
+        c = self.config
+        budget = c.files_chars
+        total = sum(f.chars for f in self.files)
+        if self._original and self._original not in question:
+            question = f"{question} {self._original}"  # rank on the user's own words too
+        parts: List[str] = []
+        if total <= budget:
+            for f in self.files:
+                parts.append(f'<file id="{f.id}" path="{f.path}">\n{f.text}\n</file>')
+            self.trace.log("files", f"{len(self.files)} attached file(s), {total:,} chars, all included")
+        else:
+            # Rank every chunk of every file against the question, keep the best that fit.
+            chunks: List[Tuple[int, int, str]] = []   # (file index, chunk index, text)
+            for fi, f in enumerate(self.files):
+                for ci, ch in enumerate(chunk_text(f.text, c.chunk_chars)):
+                    chunks.append((fi, ci, ch))
+            names = [self.files[fi].path + " " for fi, _, _ in chunks]
+            scores = bm25_scores(question, [n + ch for n, (_, _, ch) in zip(names, chunks)])
+            order = sorted(range(len(chunks)), key=lambda i: scores[i], reverse=True)
+            if c.embed_model and len(order) > 1:
+                shortlist = order[:200]
+                try:
+                    vecs = self.llm.embed(c.embed_model, [question] + [chunks[i][2] for i in shortlist])
+                    sims = [cosine(vecs[0], v) for v in vecs[1:]]
+                    order = [shortlist[j] for j in sorted(range(len(shortlist)), key=lambda j: sims[j],
+                                                          reverse=True)]
+                except Exception as e:
+                    self.trace.log("files", f"embedding failed, using keyword ranking: {e}")
+            picked, used = [], 0
+            for i in order:
+                if used + len(chunks[i][2]) > budget:
+                    continue
+                picked.append(i)
+                used += len(chunks[i][2])
+            by_file: Dict[int, List[Tuple[int, str]]] = {}
+            for i in picked:
+                fi, ci, ch = chunks[i]
+                by_file.setdefault(fi, []).append((ci, ch))
+            for fi, f in enumerate(self.files):
+                if fi in by_file:
+                    text = "\n[...]\n".join(ch for _, ch in sorted(by_file[fi]))
+                    parts.append(f'<file id="{f.id}" path="{f.path}" excerpt="true">\n{text}\n</file>')
+            skipped = [f.path for fi, f in enumerate(self.files) if fi not in by_file]
+            if skipped:
+                parts.append("Also attached but not shown (less relevant): " + ", ".join(skipped[:50])
+                             + (" ..." if len(skipped) > 50 else ""))
+            self.trace.log("files", f"{len(self.files)} attached file(s), {total:,} chars: using the "
+                                    f"{len(picked)} most relevant excerpts ({used:,} chars)")
+        self._files_ctx = ("Attached files (cite them like [F1]):\n" + "\n\n".join(parts))
+        return self._files_ctx
+
+    def _with_files(self, question: str, body: str) -> str:
+        block = self.files_block(question)
+        return f"{block}\n\n{body}" if block else body
+
+    def _mode_prompt(self) -> str:
+        return f"\n\n{self.mode.prompt}" if self.mode and self.mode.prompt else ""
+
+    def _writer_system(self, template: str, **kw: Any) -> str:
+        system = template.format(voice=self.persona.voice() + self._mode_prompt(), today=self._today(), **kw)
+        return system + "\n\n" + P.OUTPUT_INSTRUCTIONS if self.output else system
+
+    # ----- drafting and checking ------------------------------------------------------
+    def draft(self, question: str, notes_text: str) -> List[Draft]:
+        c = self.config
+        drafts = []
+        for spec in c.drafters:
+            model = spec.model or c.model
+            role = P.ROLES.get(spec.role, spec.role)  # unknown role = treat as custom instruction
+            text = self._ask(
+                "draft", model, P.DRAFT_SYSTEM.format(role=role, today=self._today()) + self._mode_prompt(),
+                self._with_files(question, f"Question: {question}\n\nResearch notes:\n{notes_text}"),
+                temperature=spec.temperature, think=c.thinks("draft"),
+            )
+            drafts.append(Draft(spec.role, model, text))
+            self.trace.log("draft", f"{spec.role} ({model}) drafted {len(text)} chars")
+        return drafts
+
+    def judge(self, question: str, notes_text: str, drafts: List[Draft]) -> Dict[str, Any]:
+        c = self.config
+        drafts_text = "\n\n".join(f"<draft {i + 1} — {d.role}>\n{d.text}\n</draft>" for i, d in enumerate(drafts))
+        report = self._ask_json(
+            "judge", c.model_for("judge"), P.JUDGE_SYSTEM,
+            self._with_files(question, f"Question: {question}\n\nResearch notes:\n{notes_text}"
+                                       f"\n\nDrafts:\n{drafts_text}"),
+            P.JUDGE_SCHEMA, temperature=0.2, think=c.thinks("judge"),
+        )
+        report.setdefault("missing", [])
+        report.setdefault("solved", False)
+        self.trace.log(
+            "judge",
+            f"solved={report.get('solved')} confidence={report.get('confidence')} "
+            f"conflicts={len(report.get('conflicts', []))} missing={len(report['missing'])}",
+            report=report,
+        )
+        return report
+
+    def write(self, question: str, notes_text: str, drafts: List[Draft], review: Dict[str, Any],
+              history: Optional[List[Message]] = None) -> str:
+        c = self.config
+        convo = (f"Earlier conversation (for context and tone):\n"
+                 f"{render_history(history, self.persona.name)}\n\n") if history else ""
+        user = f"{convo}Question: {question}\n\nResearch notes:\n{notes_text}"
+        if drafts:
+            drafts_text = "\n\n".join(f"<draft — {d.role}>\n{d.text}\n</draft>" for d in drafts)
+            user += f"\n\nDrafts:\n{drafts_text}"
+        if review:
+            user += f"\n\nReview:\n{json.dumps(review, indent=2)}"
+        return self._ask(
+            "write", c.model_for("writer"), self._writer_system(P.WRITE_SYSTEM),
+            self._with_files(question, user), temperature=0.3, think=c.thinks("write"), stream=True,
+        )
+
+    def answer_directly(self, message: str, history: Optional[List[Message]] = None,
+                        question: Optional[str] = None) -> str:
+        c = self.config
+        system = self._writer_system(P.DIRECT_SYSTEM, knowledge=self.persona.knowledge_block())
+        return self._ask("direct", c.model_for("writer"), system,
+                         self._with_files(question or message, message),
+                         temperature=0.5, think=c.thinks("direct"), history=history, stream=True)
+
+    # ----- main entry ------------------------------------------------------------
+    def run(self, question: str, history: Optional[List[Message]] = None,
+            files: Optional[List[InputFile]] = None, output: bool = False) -> Result:
+        """Answer `question`.
+
+        history -- earlier chat as [{"role": "user"|"assistant", "content": ...}]
+        files   -- attached files, e.g. ponder.load_inputs(["notes/", "paper.pdf"])
+        output  -- let the model write files; they come back in Result.files
+        """
+        self.trace = Trace(self.on_event)
+        self.pad = Scratchpad()
+        self.files = list(files or [])
+        self.output = output
+        self._files_ctx = None
+        self._original = question
+        c = self.config
+        start = time.monotonic()
+        history = clean_history(history, c.history_messages, c.history_chars)
+        original = question
+        self.trace.log("effort", c.describe() + (", writing files" if output else ""))
+
+        mode, question = self.route(question, history)
+        if mode == "design":
+            return self.design(original, question, history, start)
+        if mode == "direct":
+            raw = self.answer_directly(original, history, question)
+            return self._finish(original, raw, "direct", start)
+
+        pairs = self.plan(question)
+        drafts: List[Draft] = []
+        review: Dict[str, Any] = {}
+        rounds = 0
+        for rounds in range(1, c.max_rounds + 1):
+            self.trace.log("round", f"round {rounds}/{c.max_rounds}")
+            new = self.gather(question, pairs, rounds)
+            self.trace.log("gather", f"{len(new)} new notes ({len(self.pad.notes)} total)")
+
+            if not (c.use_judge and c.drafters):
+                break  # nothing to check the notes against: go straight to the answer
+
+            notes_text = render_notes(self._notes_for_prompt(question))
+            drafts = self.draft(question, notes_text)
+            review = self.judge(question, notes_text, drafts)
+
+            if review.get("solved") or rounds == c.max_rounds:
+                break
+            gaps = [str(g) for g in review.get("missing", []) if str(g).strip()]
+            if not gaps:
+                break
+            pairs = self.plan(question, gaps)
+            if not pairs:
+                self.trace.log("plan", "no new queries to try; stopping")
+                break
+
+        notes_text = render_notes(self._notes_for_prompt(question))
+        raw = self.write(question, notes_text, drafts, review, history)
+        return self._finish(original, raw, "research", start, rounds, drafts, review)
+
+    def _finish(self, question: str, raw: str, mode: str, start: float, rounds: int = 0,
+                drafts: Optional[List[Draft]] = None, review: Optional[Dict[str, Any]] = None) -> Result:
+        out_files: List[OutputFile] = []
+        problems: List[str] = []
+        if self.output:
+            raw, out_files, problems = parse_file_blocks(raw)
+            for p in problems:
+                self.trace.log("files", p)
+            if out_files:
+                self.trace.log("files", f"wrote {len(out_files)} file(s): "
+                                        + ", ".join(f.path for f in out_files[:10]))
+        answer, sources = renumber_citations(raw, self.pad.notes, self.files)
+        if self.output and any(s.kind == "paper" for s in sources):
+            from .papers import to_bibtex
+            bib = to_bibtex([s.meta for s in sources if s.kind == "paper"])
+            if bib and not any(f.path.endswith(".bib") for f in out_files):
+                out_files.append(OutputFile("references.bib", bib))
+        elapsed = time.monotonic() - start
+        if mode == "direct":
+            self.trace.log("done", f"answered directly in {elapsed:.0f}s")
+        else:
+            self.trace.log("done", f"finished after {rounds} round(s) in {elapsed:.0f}s, "
+                                   f"{len(sources)} sources cited")
+        return Result(question, answer, mode, sources, rounds, list(self.pad.notes),
+                      drafts or [], review or {}, self.trace, self.config.effort, elapsed,
+                      out_files, [f.path for f in self.files], problems,
+                      self.mode.id if self.mode else "")
+
+    # ----- 3D design mode ----------------------------------------------------------------
+    def _scad_from(self, model: str, system: str, user: str, stage: str, temperature: float = 0.3) -> Optional[str]:
+        from .cad import extract_scad
+        reply = self._ask(stage, model, system, user, temperature=temperature, think=self.config.thinks("write"))
+        return extract_scad(reply)
+
+    def _compile(self, scad: Any, code: str, extra_files: Dict[str, str], fix_system: str, question: str,
+                 attempts: int, label: str = "") -> Tuple[str, Any]:
+        """Compile and render, asking the coder to fix compile errors. Returns (code, render)."""
+        coder = self.config.model_for("writer")
+        render = None
+        for attempt in range(attempts + 1):
+            self.trace.log("design", f"compiling and rendering{label}" + (f" (fix {attempt})" if attempt else ""))
+            render = scad.render(code, extra_files=extra_files)
+            if render.ok or attempt == attempts:
+                break
+            errs = "\n".join(render.errors[:15])
+            self.trace.log("design", f"compile error: {render.errors[0][:120] if render.errors else '?'}")
+            fixed = self._scad_from(coder, fix_system,
+                                    f"Request: {question}\n\nCode:\n```openscad\n{code}```\n\nErrors:\n{errs}",
+                                    "design", temperature=0.2)
+            code = fixed or code
+        return code, render
+
+    def design(self, original: str, question: str, history: List[Message], start: float) -> Result:
+        """Write OpenSCAD (using SHEP's shape library), compile it (fixing errors), render views,
+        have a vision model describe the renders without seeing the request, judge that against
+        the request, revise, and hand back the files. At high effort, several drafts compete."""
+        from .cad import design_name, extract_scad, library_summary, standalone
+        c = self.config
+        coder = c.model_for("writer")
+        problems: List[str] = []
+        attached_scad = [f for f in self.files if f.path.lower().endswith(".scad")]
+        extra_files = {f.path: f.text for f in attached_scad}
+        name = design_name(original, attached_scad[0].path if attached_scad else None)
+
+        # 1. look up real dimensions/specs and docs, if the request needs them
+        notes_text = "(no notes)"
+        if c.max_rounds > 0 and c.pages_per_round > 0:
+            system = P.CAD_PLAN_SYSTEM.format(today=self._today(), max_queries=c.queries_per_round)
+            data = self._ask_json("plan", c.model_for("fast"), system, f"Request: {question}", P.PLAN_SCHEMA)
+            pairs = [(str(sq.get("question", question)), str(q).strip())
+                     for sq in data.get("subquestions", []) or [] for q in sq.get("queries", []) or []
+                     if str(q).strip()][: c.queries_per_round]
+            if pairs:
+                self.trace.log("plan", f"looking up {len(pairs)} spec(s): " + "; ".join(q for _, q in pairs))
+                new = self.gather(question, pairs, 1)
+                self.trace.log("gather", f"{len(new)} notes on specs")
+            else:
+                self.trace.log("plan", "no specs to look up")
+            notes_text = render_notes(self._notes_for_prompt(question))
+
+        convo = (f"Earlier conversation:\n{render_history(history, self.persona.name)}\n\n") if history else ""
+        voice = self.persona.voice() + self._mode_prompt()
+        lib = library_summary()
+        write_system = P.CAD_WRITE_SYSTEM.format(voice=voice, today=self._today(), library=lib)
+        fix_system = P.CAD_FIX_SYSTEM.format(voice=voice, library=lib)
+        revise_system = P.CAD_REVISE_SYSTEM.format(voice=voice, library=lib)
+        brief = self._with_files(question, f"{convo}Request: {question}\n\nResearch notes:\n{notes_text}")
+
+        # 2. draft: one version, or several at high effort (different temperatures)
+        scad = self.openscad
+        n = max(1, c.design_candidates) if scad.available else 1
+        drafts: List[str] = []
+        for i, temp in enumerate([0.3, 0.7, 0.9, 1.0][:n] + [1.0] * max(0, n - 4)):
+            self.trace.log("design", "writing OpenSCAD" + (f" (draft {i + 1} of {n})" if n > 1 else ""))
+            code = self._scad_from(coder, write_system, brief, "design", temperature=temp)
+            if code:
+                drafts.append(code)
+        if not drafts:
+            raw = self._ask("design", coder, write_system, brief + "\n\n(Reply with the code in one ```openscad block.)",
+                            temperature=0.2)
+            code = extract_scad(raw)
+            if code:
+                drafts.append(code)
+        if not drafts:
+            return self._finish_design(original, "I couldn't produce OpenSCAD code for that. Could you "
+                                       "describe the part in more detail?", None, None, start, problems)
+        if not scad.available:
+            problems.append("OpenSCAD isn't installed, so the design wasn't compiled, rendered or checked. "
+                            "Install it from https://openscad.org (or set OPENSCAD to its path).")
+            self.trace.log("design", "OpenSCAD not found: skipping compile and checks")
+            return self._finish_design(original, None, standalone(drafts[0]), None, start, problems, notes_text,
+                                       {}, name, question)
+
+        # 3. compile each draft, fixing errors
+        compiled: List[Tuple[str, Any]] = []
+        last: Tuple[str, Any] = (drafts[-1], None)
+        for i, d in enumerate(drafts):
+            label = f" draft {i + 1}" if len(drafts) > 1 else ""
+            attempts = c.design_fix_attempts if len(drafts) == 1 else min(1, c.design_fix_attempts)
+            code_i, render_i = self._compile(scad, d, extra_files, fix_system, question, attempts, label)
+            last = (code_i, render_i)
+            if render_i is not None and render_i.ok:
+                compiled.append((code_i, render_i))
+                self.trace.log("design", f"compiled{label}: {render_i.measurements()}")
+        if not compiled:
+            code, render = last
+            problems.append("The design still doesn't compile: "
+                            + ("; ".join((render.errors if render else [])[:3]) or "unknown error"))
+            return self._finish_design(original, None, standalone(code), render, start, problems, notes_text,
+                                       {}, name, question)
+        code, render = compiled[0]
+        if len(compiled) > 1:
+            code, render = self._pick_best(question, compiled)
+
+        # 4. look at it without knowing the request, judge, revise
+        review: Dict[str, Any] = {}
+        checks_left = c.design_checks
+        if checks_left > 0 and not render.images:
+            self.trace.log("design", "no renders came back, skipping the visual check")
+        while checks_left > 0 and render.images:
+            checks_left -= 1
+            review = self._check_design(question, notes_text, code, render)
+            if review.get("matches") or not review.get("problems"):
+                break
+            issues = "\n".join(f"- {p}" for p in review.get("problems", []))
+            seen = review.get("seen") or {}
+            looks = f"\n\nWhat it currently looks like: {seen.get('shape', '')}. {seen.get('description', '')}" if seen else ""
+            self.trace.log("design", f"revising ({len(review.get('problems', []))} issue(s))")
+            revised = self._scad_from(coder, revise_system,
+                                      f"{brief}\n\nCurrent code:\n```openscad\n{code}```\n\n"
+                                      f"Measurements: {render.measurements()}{looks}\n\nProblems found:\n{issues}",
+                                      "design")
+            if not revised or revised == code:
+                break
+            new_code, new_render = self._compile(scad, revised, extra_files, fix_system, question,
+                                                 c.design_fix_attempts)
+            if new_render is None or not new_render.ok:
+                problems.append("A revision didn't compile, so the files are from the last version that did.")
+                break
+            code, render = new_code, new_render
+            self.trace.log("design", f"compiled: {render.measurements()}")
+
+        return self._finish_design(original, None, standalone(code), render, start, problems, notes_text, review,
+                                   name, question)
+
+    def _describe(self, render: Any) -> Optional[Dict[str, Any]]:
+        """The vision model says what it sees, without being told what it's meant to be."""
+        c = self.config
+        if not c.vision_model or not render.images:
+            return None
+        views = list(render.images)
+        self.trace.log("look", f"describing {len(views)} renders with {c.vision_model} (without the request)")
+        seen = self._ask_json("look", c.vision_model, P.CAD_DESCRIBE_SYSTEM,
+                              f"Images, in order: {', '.join(views)} views.\nMeasured size: {render.measurements()}.",
+                              P.CAD_DESCRIBE_SCHEMA, temperature=0.1, think=False,
+                              images=[render.images[v] for v in views])
+        self.trace.log("look", f"sees: {seen.get('shape', '?')}. {seen.get('description', '')}"[:300])
+        return seen
+
+    def _check_design(self, question: str, notes_text: str, code: str, render: Any) -> Dict[str, Any]:
+        c = self.config
+        seen = self._describe(render)
+        if seen:
+            looked = ("What a reviewer saw in the renders, WITHOUT knowing what was asked for:\n"
+                      + json.dumps(seen, indent=1))
+        else:
+            self.trace.log("check", "no vision model: checking the code and measurements only")
+            looked = "(No images available: judge from the code and measurements.)"
+        user = (f"Request: {question}\n\n{looked}\n\nMeasurements: {render.measurements()}\n\n"
+                f"Relevant specs:\n{notes_text}\n\nOpenSCAD code:\n```openscad\n{code}```")
+        review = self._ask_json("check", c.model_for("judge"), P.CAD_CHECK_SYSTEM, user, P.CAD_CHECK_SCHEMA,
+                                temperature=0.2, think=c.thinks("judge"))
+        review.setdefault("problems", [])
+        if seen:
+            review["seen"] = seen
+        self.trace.log("check", ("looks right" if review.get("matches") else
+                                 f"{len(review['problems'])} problem(s): " + "; ".join(map(str, review["problems"][:3])))[:300],
+                       review=review)
+        return review
+
+    def _pick_best(self, question: str, compiled: List[Tuple[str, Any]]) -> Tuple[str, Any]:
+        seen = [self._describe(r) for _, r in compiled]
+        listing = "\n\n".join(
+            f"Candidate {i + 1}: measured {r.measurements()}.\n"
+            + (f"A reviewer who didn't know the request saw: {json.dumps(s)}" if s else
+               f"Code:\n```openscad\n{code[:3000]}```")
+            for i, ((code, r), s) in enumerate(zip(compiled, seen)))
+        data = self._ask_json("check", self.config.model_for("judge"), P.CAD_PICK_SYSTEM,
+                              f"Request: {question}\n\n{listing}", P.CAD_PICK_SCHEMA, temperature=0.1)
+        try:
+            best = min(max(int(data.get("best", 1)) - 1, 0), len(compiled) - 1)
+        except (TypeError, ValueError):
+            best = 0
+        self.trace.log("check", f"picked draft {best + 1} of {len(compiled)}: {data.get('reason', '')}"[:300])
+        return compiled[best]
+
+    def _finish_design(self, original: str, answer: Optional[str], code: Optional[str], render: Any,
+                       start: float, problems: List[str], notes_text: str = "",
+                       review: Optional[Dict[str, Any]] = None, name: str = "design",
+                       question: str = "") -> Result:
+        c = self.config
+        out: List[OutputFile] = []
+        if code:
+            out.append(OutputFile(f"{name}.scad", code))
+        if render is not None and render.ok:
+            if render.stl:
+                out.append(OutputFile(f"{name}.stl", data=render.stl))
+            for view, png in render.images.items():
+                out.append(OutputFile(f"renders/{name}_{view}.png", data=png))
+        if answer is None:
+            facts = render.measurements() if render is not None else "not compiled"
+            left = review.get("problems") if review and not review.get("matches") else []
+            user = (f"Request: {question}\n\nMeasurements: {facts}\n\nResearch notes:\n{notes_text}\n\n"
+                    f"Final OpenSCAD code:\n```openscad\n{code}```\n\n"
+                    f"Remaining issues from the last check: {json.dumps(left)}\n"
+                    f"Other problems: {json.dumps(problems)}")
+            answer = self._ask("write", c.model_for("writer"),
+                               P.CAD_ANSWER_SYSTEM.format(voice=self.persona.voice() + self._mode_prompt(),
+                                                          today=self._today()),
+                               user, temperature=0.3, think=c.thinks("write"), stream=True)
+            from .cad import extract_scad
+            if extract_scad(answer) and "```" in answer:  # keep the chat tidy: code lives in the file
+                import re as _re
+                answer = _re.sub(r"```.*?```", f"(see `{name}.scad`)", answer, flags=_re.S)
+        text, sources = renumber_citations(answer, self.pad.notes, self.files)
+        elapsed = time.monotonic() - start
+        self.trace.log("done", f"design finished in {elapsed:.0f}s: {len(out)} file(s)")
+        return Result(original, text, "design", sources, 1, list(self.pad.notes), [], review or {},
+                      self.trace, c.effort, elapsed, out, [f.path for f in self.files], problems,
+                      self.mode.id if self.mode else "")
+
+
+def ask(question: str, history: Optional[List[Message]] = None, effort: str = "medium",
+        files: Optional[List[str]] = None, output: bool = False, **config_kwargs: Any) -> Result:
+    """One-liner: ponder.ask("summarise these", files=["notes/"], effort="low").
+    `files` here are paths; they're read with load_inputs()."""
+    from .files import load_inputs
+
+    loaded = load_inputs(files) if files else None
+    return Researcher(Config.from_effort(effort, **config_kwargs)).run(question, history, loaded, output)

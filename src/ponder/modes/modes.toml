@@ -56,7 +56,8 @@ effort = "medium"
 # openscad: parametric .scad designs. python: Python scripts (shep_mesh on manifold3d) that build
 # or edit STL files; needs  pip install manifold3d numpy. Remove "python" to turn scripts off.
 # images: look up reference pictures of the object when you name one and attach none
-tools = ["web", "openscad", "python", "images"]
+# models: find and download existing STL models online ("find me a ... model")
+tools = ["web", "openscad", "python", "images", "models"]
 # auto: OpenSCAD unless you attach an STL, ask for Python, or OpenSCAD can't build it
 design_tool = "auto"
 write_files = true

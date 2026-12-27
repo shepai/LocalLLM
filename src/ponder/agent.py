@@ -12,6 +12,7 @@ import base64
 import datetime as _dt
 import json
 import re
+import urllib.parse
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -715,6 +716,9 @@ class Researcher:
         original = question
         self.trace.log("effort", c.describe() + (", writing files" if output else ""))
 
+        if self._wants_existing(original) and (self._designs() and self._uses("models")
+                                               or not self._designs() and self._about_3d(original, history)):
+            return self.find_models(original, question, start, history)
         if not self._designs():          # 3D design mode uses pictures as references instead
             self._see_pictures()
         if self._about_pictures(question):
@@ -1030,9 +1034,10 @@ class Researcher:
         if not py_on or has_scad or _re.search(r"\b(openscad|\.scad)\b", low):
             return "openscad"
         pref = getattr(self.mode, "design_tool", "auto")
-        if pref == "python" and self.pymesh.available:
+        full = self.pymesh.available and getattr(self.pymesh, "has_manifold", True)   # new solids need manifold3d
+        if pref == "python" and full:
             return "python"
-        if (not scad_on or not self.openscad.available) and self.pymesh.available:
+        if (not scad_on or not self.openscad.available) and full:
             return "python"
         return "openscad" if scad_on else "python"
 
@@ -1068,11 +1073,15 @@ class Researcher:
         if not pm.available:
             problems.append("The Python mesh tools aren't installed. In SHEP's environment run:  "
                             "pip install manifold3d numpy   then start SHEP again.")
-            self.trace.log("design", "manifold3d isn't installed: can't run Python designs")
+            self.trace.log("design", "numpy isn't installed: can't run Python designs")
             return self._finish_design(original, "I need the Python mesh tools for this, and they aren't installed. "
                                        "In the terminal where you run SHEP, run `pip install manifold3d numpy`, "
                                        "restart SHEP and ask again.", None, None, start, problems,
                                        name=name, question=question, lang="python")
+        if pm.available and not getattr(pm, "has_manifold", True):
+            brief += ("\n\nNOTE: manifold3d isn't installed, so only numpy works: edit attached STLs with "
+                      "load_triangles() / save_triangles(), or build raw meshes with save_mesh(). Don't call box(), "
+                      "cylinder(), load_stl() or other solid functions.")
         voice = self.persona.voice() + self._mode_prompt()
         helpers = helper_docs()
         write_system = P.CAD_PY_WRITE_SYSTEM.format(voice=voice, today=self._today(), helpers=helpers)
@@ -1150,6 +1159,135 @@ class Researcher:
             review["final_checked"] = True
         return self._finish_design(original, None, code, render, start, problems, notes_text, review, name,
                                    question, lang="python")
+
+    # ----- existing models from the web ------------------------------------------------------
+    def _wants_existing(self, text: str) -> bool:
+        low = text.lower()
+        if re.search(r"https?://\S+", text) and re.search(r"\.(stl|zip)\b|thingiverse|printables|github|grabcad|"
+                                                          r"myminifactory|cults3d", low):
+            return True
+        return bool(re.search(r"\b(find|download|search for|search|look up|look for|get me|fetch|grab)\b.{0,60}"
+                              r"\b(existing|online|on the internet|on thingiverse|on printables|ready[- ]made|"
+                              r"model|models|stl|stls|file|files)\b", low)
+                    and re.search(r"\b(existing|online|internet|thingiverse|printables|download|ready[- ]made|"
+                                  r"someone|already)\b", low))
+
+    def _about_3d(self, text: str, history: Optional[List[Message]] = None) -> bool:
+        """In other modes: is this about a 3D model (now or in the last few messages)?"""
+        recent = " ".join(str(m.get("content", ""))[:600] for m in (history or [])[-4:])
+        return bool(re.search(r"\b(stl|stls|3d|3-d|printable|3d[- ]print\w*|thingiverse|printables|mesh|cad|"
+                              r"openscad)\b", (text + " " + recent).lower()))
+
+    def find_models(self, original: str, question: str, start: float,
+                    history: Optional[List[Message]] = None) -> Result:
+        """Find existing models (a link in the request, Thingiverse, or pages linking STLs), download
+        them, render previews, and hand them back with their credits and licences."""
+        from .mesh import mesh_stats, render_views, stl_triangles
+        from .models_online import Thingiverse, WebModels, download, thingiverse_token
+        c = self.config
+        problems: List[str] = []
+        want = {"low": 1, "medium": 3, "high": 4, "extra": 5}.get(c.effort, 3)
+        hits: List[Any] = []
+        web = WebModels(self.search)
+        for url in re.findall(r"https?://[^\s)>\]]+", original)[:3]:
+            url = url.rstrip(".,;")
+            self.trace.log("models", f"reading {url}")
+            name = urllib.parse.unquote(url.split("?")[0].rsplit("/", 1)[-1]) or "model.stl"
+            from .models_online import ModelHit, github_raw
+            if re.search(r"\.(stl|zip)$", url.split("?")[0], re.I):
+                hits.append(ModelHit(name, url, "link", files=[(name, github_raw(url))]))
+            else:
+                hit = web.from_page(url)
+                if hit:
+                    hits.append(hit)
+                else:
+                    problems.append(f"No STL or zip links on {url}.")
+        recent = "\n".join(f"{m.get('role')}: {str(m.get('content', ''))[:300]}" for m in (history or [])[-4:])
+        if not hits:
+            data = self._ask_json("models", c.model_for("fast"),
+                                  "Turn the request into a short search phrase for 3D model sites: the object "
+                                  "itself, no filler words. If the request says \"it\" or \"that\", the object is "
+                                  "the one the earlier messages were about.",
+                                  (f"Earlier messages:\n{recent}\n\n" if recent else "") + f"Request: {original}",
+                                  {"type": "object", "properties": {"query": {"type": "string"}},
+                                   "required": ["query"]}, max_tokens=80)
+            query = str(data.get("query") or "").strip() or re.sub(
+                r"\b(go online|online|find|download|search for|search|look up|get me|existing|a|an|the|me|"
+                r"model|models|stl|file|files|and|show|it|for|of|please|can you)\b", " ", original.lower()).strip()
+            query = " ".join(query.split())[:80] or original[:80]
+            token = thingiverse_token()
+            if token:
+                self.trace.log("models", f"searching Thingiverse for: {query}")
+                try:
+                    hits += Thingiverse(token).search(query, want)
+                except Exception as e:
+                    problems.append(f"Thingiverse search failed ({type(e).__name__}: {e}).")
+            if len(hits) < want:
+                self.trace.log("models", f"searching the web for pages with STL files: {query}")
+                hits += web.search(query, want - len(hits))
+        found = []
+        for hit in hits[:want]:
+            self.trace.log("models", f"downloading from {hit.page}")
+            got = download(hit)
+            if got.stls:
+                found.append(got)
+                self.trace.log("models", f"got {', '.join(n for n, _ in got.stls)}")
+            else:
+                problems.append(f"Couldn't download an STL from {hit.page}.")
+        out: List[OutputFile] = []
+        lines: List[str] = []
+        credits = ["# Where these models came from", ""]
+        used_names: set = set()
+        for i, got in enumerate(found, 1):
+            hit = got.hit
+            slug = re.sub(r"[^a-z0-9]+", "_", hit.title.lower()).strip("_")[:40] or f"model_{i}"
+            while slug in used_names:
+                slug += "_2"
+            used_names.add(slug)
+            first = True
+            sizes = []
+            for name, stl_bytes in got.stls:
+                path = f"models/{i}_{slug}/{name}"
+                out.append(OutputFile(path, data=stl_bytes))
+                try:
+                    tris = stl_triangles(stl_bytes)
+                    size, _vol, n_tri, _ = mesh_stats(tris)
+                    sizes.append(f"{name}: {size[0]:.0f} × {size[1]:.0f} × {size[2]:.0f} mm, {n_tri:,} triangles")
+                    if first:
+                        views = render_views(tris, 512, ("iso", "front"))
+                        for v, png in views.items():
+                            out.append(OutputFile(f"models/{i}_{slug}/preview_{v}.png", data=png))
+                        first = False
+                except Exception:
+                    sizes.append(name)
+            lic = hit.license or "not stated: check the page before sharing or selling prints"
+            by = f" by {hit.author}" if hit.author else ""
+            lines.append(f"**{i}. [{hit.title}]({hit.page})**{by}  \nLicence: {lic}  \n" + "; ".join(sizes))
+            credits += [f"## {i}. {hit.title}", f"- Page: {hit.page}", f"- Author: {hit.author or 'see page'}",
+                        f"- Licence: {lic}", f"- Files: {', '.join(n for n, _ in got.stls)}", ""]
+        if out:
+            out.append(OutputFile("models/SOURCES.md", "\n".join(credits)))
+        elapsed = time.monotonic() - start
+        if not found:
+            tip = ("" if thingiverse_token() else " Setting a Thingiverse app token (SHEP_THINGIVERSE_TOKEN) gives "
+                   "SHEP a much bigger library to search.")
+            answer = ("I couldn't find a downloadable STL for that. Paste a link to a model page or an .stl/.zip file "
+                      "and I'll fetch it." + tip)
+            if problems:
+                answer += "\n\n" + "\n".join(f"- {p}" for p in problems[:4])
+            return Result(original, answer, "design", [], 0, [], [], {}, self.trace, c.effort, elapsed, [],
+                          [f.path for f in self.files], problems, self.mode.id if self.mode else "")
+        example = "make model 2 20% bigger" if len(found) > 1 else "make it 20% bigger"
+        answer = (f"I found {len(found)} model{'s' if len(found) > 1 else ''}. The viewer shows the first; each one's "
+                  "files and preview pictures are in the download box.\n\n" + "\n\n".join(lines) +
+                  "\n\nCheck each licence before sharing or selling prints: the details are in `models/SOURCES.md`. "
+                  f"To change one, just say what to do, e.g. \"{example}\" or \"cut a 5 mm hole "
+                  "through the middle\", and I'll write a script to edit it.")
+        if problems:
+            answer += "\n\nNot everything worked:\n" + "\n".join(f"- {p}" for p in problems[:4])
+        self.trace.log("done", f"found {len(found)} model(s) in {elapsed:.0f}s")
+        return Result(original, answer, "design", [], 0, [], [], {}, self.trace, c.effort, elapsed, out,
+                      [f.path for f in self.files], problems, self.mode.id if self.mode else "")
 
     # ----- reference pictures ---------------------------------------------------------------
     def _references(self, original: str, question: str) -> str:

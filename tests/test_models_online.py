@@ -1,0 +1,232 @@
+"""Finding and downloading existing STL models, showing them, and editing them in a follow-up."""
+import io
+import json
+import zipfile
+
+import pytest
+
+import ponder.models_online as MO
+from ponder import Config
+from ponder.llm import ChatResponse
+from ponder.models_online import ModelHit, Thingiverse, WebModels, download, github_raw, is_stl, links_on_page, unpack
+from ponder.server import wants_edit
+from ponder.service import Assistant
+from ponder.store import ChatStore
+
+from test_mesh import PyLLM, box_stl, pm
+from test_pipeline import FakeFetcher, FakeSearch
+
+np = pytest.importorskip("numpy")
+
+
+def zipped(**files):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+def test_stl_checks_and_zip_unpacking():
+    stl = box_stl()
+    assert is_stl(stl) and not is_stl(b"<html>" + b"x" * 200)
+    assert unpack("a/b/part.stl", stl) == [("part.stl", stl)]
+    z = zipped(**{"files/body.stl": stl, "files/readme.txt": b"hi", "images/x.png": b"\x89PNG"})
+    assert unpack("thing.zip", z) == [("body.stl", stl)]
+    assert unpack("page.html", b"<html></html>" * 20) == []
+
+
+def test_links_on_a_page_and_github_raw_files():
+    page = b'''<a href="/o/r/blob/main/stl/body.stl">body</a> <a href='parts.zip'>all</a>
+               <a href="https://cdn.example.com/x.STL?v=2">x</a> <a href="readme.md">r</a>'''
+    links = links_on_page("https://github.com/o/r", page)
+    assert links == ["https://raw.githubusercontent.com/o/r/main/stl/body.stl", "https://github.com/o/parts.zip",
+                     "https://cdn.example.com/x.STL?v=2"]
+    assert github_raw("https://example.com/a.stl") == "https://example.com/a.stl"
+
+
+def test_thingiverse_search_keeps_credits_and_sends_the_token():
+    seen = []
+
+    def get(url, headers=None, limit=0, timeout=0):
+        seen.append((url, headers))
+        if "/search/" in url:
+            return json.dumps({"hits": [{"id": 7, "name": "Hilux"}, {"id": 8, "name": "No STL"}]}).encode()
+        if url.endswith("/things/7"):
+            return json.dumps({"name": "Toyota Hilux 1:24", "public_url": "https://www.thingiverse.com/thing:7",
+                               "creator": {"name": "maker"}, "license": "Creative Commons - Attribution"}).encode()
+        if url.endswith("/things/7/files"):
+            return json.dumps([{"name": "body.stl", "download_url": "https://api.thingiverse.com/files/1/download"},
+                               {"name": "notes.pdf", "download_url": "https://x/pdf"}]).encode()
+        if url.endswith("/things/8"):
+            return b"{}"
+        if url.endswith("/things/8/files"):
+            return b"[]"
+        raise AssertionError(url)
+    hits = Thingiverse("tok", get).search("toyota hilux", 2)
+    assert len(hits) == 1
+    h = hits[0]
+    assert (h.title, h.author, h.license, h.files) == ("Toyota Hilux 1:24", "maker", "Creative Commons - Attribution",
+                                                       [("body.stl", "https://api.thingiverse.com/files/1/download")])
+    assert seen[0][0].startswith("https://api.thingiverse.com/search/toyota%20hilux/")
+    assert all(hd == {"Authorization": "Bearer tok"} for _, hd in seen)
+
+
+def small_stl():
+    import struct
+    tri = struct.pack("<12fH", 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0)
+    return b"\0" * 80 + struct.pack("<I", 1) + tri
+
+
+def fake_web(stl):
+    def get(url, headers=None, limit=0, timeout=0):
+        if url.endswith(".stl"):
+            return stl
+        if url.endswith("/0"):
+            return (b"<title>Hilux model</title> CC-BY-4.0 <a href='hilux_body.stl'>STL</a>"
+                    b"<a href='wheel.stl'>wheel</a>")
+        return b"<html>no files here</html>"
+    return get
+
+
+def test_web_search_finds_pages_with_stl_links():
+    hits = WebModels(FakeSearch(), fake_web(box_stl())).search("toyota hilux", 3)
+    assert hits and hits[0].title == "Hilux model" and hits[0].license.startswith("CC-BY-4.0")
+    assert [n for n, _ in hits[0].files] == ["hilux_body.stl", "wheel.stl"]          # page order
+    got = download(hits[0], lambda url, *a, **k: box_stl() if "wheel" in url else small_stl())
+    assert [n for n, _ in got.stls] == ["wheel.stl", "hilux_body.stl"]               # biggest first
+
+
+class FindLLM(PyLLM):
+    def chat(self, model, messages, **kw):
+        import re
+        system, user = messages[0]["content"], messages[-1]["content"]
+        if "short search phrase for 3D model sites" in system:
+            return ChatResponse(json.dumps({"query": "toyota hilux"}))
+        if "Build the user's 3D-printable part in Python" in system and "Attached STL files" in user:
+            self.py_writes += 1
+            self.saw_stl = user
+            name = re.search(r"- (\S+\.stl)", user.split("Attached STL files", 1)[1]).group(1)
+            return ChatResponse(f"```python\nfrom shep_mesh import *\nt = load_triangles('{name}')\n"
+                                "t[..., 2] *= 3\nsave_triangles(t)\n```")
+        return super().chat(model, messages, **kw)
+
+
+def test_find_existing_model_downloads_shows_and_credits_it(monkeypatch):
+    monkeypatch.setattr(MO, "_get", fake_web(box_stl()))
+    monkeypatch.delenv("SHEP_THINGIVERSE_TOKEN", raising=False)
+    a = Assistant(Config(), llm=FindLLM(), search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm())
+    res = a.ask("go online and find an existing Toyota Hilux model and show me it", mode="cad", effort="medium")
+    paths = [f.path for f in res.files]
+    assert "models/1_hilux_model/hilux_body.stl" in paths and "models/1_hilux_model/preview_iso.png" in paths
+    assert "models/SOURCES.md" in paths
+    sources = next(f.content for f in res.files if f.path == "models/SOURCES.md")
+    assert "https://example.com/toyota-hilux-stl-file-download/0" in sources and "CC-BY-4.0" in sources
+    assert "[Hilux model](https://example.com/toyota-hilux-stl-file-download/0)" in res.answer
+    assert "Licence: CC-BY-4.0" in res.answer and "write a script to edit it" in res.answer
+
+
+def test_a_pasted_stl_link_is_fetched_directly(monkeypatch):
+    monkeypatch.setattr(MO, "_get", fake_web(box_stl()))
+    a = Assistant(Config(), llm=FindLLM(), search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm())
+    res = a.ask("download https://github.com/o/r/blob/main/arm.stl", mode="cad", effort="low")
+    assert [f.path for f in res.files if f.path.endswith(".stl")] == ["models/1_arm_stl/arm.stl"]
+
+
+def test_nothing_found_says_how_to_help(monkeypatch):
+    monkeypatch.setattr(MO, "_get", lambda *a, **k: b"<html>nothing</html>")
+    a = Assistant(Config(), llm=FindLLM(), search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm())
+    res = a.ask("find an existing model of a portal 2 core online", mode="cad", effort="low")
+    assert not res.files and "Paste a link" in res.answer and "SHEP_THINGIVERSE_TOKEN" in res.answer
+
+
+def test_follow_ups_edit_the_last_model(tmp_path):
+    assert wants_edit("make it 20% bigger") and wants_edit("cut a 5 mm hole in model 2")
+    assert not wants_edit("now design a new cup instead") and not wants_edit("thanks!")
+    store = ChatStore(tmp_path)
+    chat = store.create("find a hilux", mode="cad")
+    stl = box_stl()
+    fid = store.save_outputs([MO_out("models/1_hilux/body.stl", stl), MO_out("models/1_hilux/wheel.stl", stl),
+                              MO_out("models/2_other/other.stl", stl), MO_out("models/SOURCES.md", text="x")],
+                             chat["id"])
+    store.append(chat["id"], [{"role": "user", "content": "find a hilux"},
+                              {"role": "assistant", "content": "found", "files_id": fid}])
+    chat = store.get(chat["id"])
+    assert [n for n, _ in store.previous_models(chat, "make it bigger")] == ["body.stl", "wheel.stl"]
+    assert [n for n, _ in store.previous_models(chat, "scale model 2 by half")] == ["other.stl"]
+
+
+def MO_out(path, data=None, text=""):
+    from ponder.files import OutputFile
+    return OutputFile(path, text, data)
+
+
+def test_edit_follow_up_reaches_the_python_editor(tmp_path):
+    """An attached (or carried over) STL goes to the Python path, which edits it."""
+    from ponder.files import model_input
+    llm = PyLLM()
+    a = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm())
+    res = a.ask("make it 3 times taller", mode="cad", effort="low", files=[model_input("F1", "arm.stl", box_stl())])
+    assert llm.py_writes and "Attached STL files" in llm.saw_stl
+    assert any(f.path.endswith(".stl") for f in res.files)
+
+
+def test_finding_isnt_triggered_by_ordinary_designs():
+    a = Assistant(Config(), llm=FindLLM(), search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm())
+    r = a._researcher if hasattr(a, "_researcher") else None
+    from ponder.agent import Researcher
+    r = Researcher(Config(), llm=FindLLM(), search=FakeSearch(), fetcher=FakeFetcher())
+    assert r._wants_existing("go online and find an existing model and show me it")
+    assert r._wants_existing("download this https://www.printables.com/model/123-hilux")
+    assert r._wants_existing("can you find me a ready-made STL of a gear")
+    assert not r._wants_existing("design a phone stand with a 70 degree angle")
+    assert not r._wants_existing("make a box that fits this model")
+
+
+@pytest.mark.parametrize("mode", ["cad", "chat"])
+def test_server_carries_the_found_model_into_the_follow_up(tmp_path, monkeypatch, mode):
+    """Find a model over the web API, then "make it taller": the STL arrives as an attachment."""
+    import threading
+    import urllib.request
+    from ponder.server import PonderHTTPServer
+    monkeypatch.setattr(MO, "_get", fake_web(box_stl()))
+    llm = FindLLM()
+    a = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm())
+    httpd = PonderHTTPServer(("127.0.0.1", 0), a, token="k", quiet=True, store=ChatStore(tmp_path))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_port}"
+
+    def ask(body):
+        req = urllib.request.Request(base + "/api/ask", data=json.dumps(body).encode(),
+                                     headers={"Authorization": "Bearer k", "Content-Type": "application/json"})
+        lines = [json.loads(x) for x in urllib.request.urlopen(req, timeout=30).read().splitlines()]
+        return next(x for x in lines if x["type"] in ("result", "error"))
+    try:
+        first = ask({"question": "find an existing hilux 3D model online", "mode": mode, "effort": "low"})
+        assert first["type"] == "result" and first["files_id"]
+        assert any(f["path"].endswith("hilux_body.stl") for f in first["files"])
+        second = ask({"question": "make it 3 times taller", "chat_id": first["chat_id"], "effort": "low"})
+        assert second["type"] == "result"
+        assert "Attached STL files" in llm.saw_stl and "hilux_body.stl" in llm.saw_stl
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_chat_mode_finds_the_model_the_chat_was_about(monkeypatch):
+    monkeypatch.setattr(MO, "_get", fake_web(box_stl()))
+    seen = []
+
+    class L(FindLLM):
+        def chat(self, model, messages, **kw):
+            if "short search phrase for 3D model sites" in messages[0]["content"]:
+                seen.append(messages[-1]["content"])
+            return super().chat(model, messages, **kw)
+    a = Assistant(Config(), llm=L(), search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm())
+    history = [{"role": "user", "content": "could you 3D print a Toyota Hilux?"},
+               {"role": "assistant", "content": "Certainly, sir. A 1:24 body would print well."}]
+    res = a.ask("go online and find an existing model and show me it", history=history, mode="chat", effort="low")
+    assert seen and "Toyota Hilux" in seen[0]
+    assert any(f.path.endswith(".stl") for f in res.files)
+    plain = a.ask("find me a good recipe online for pancakes", mode="chat", effort="low")
+    assert not any(f.path.endswith(".stl") for f in plain.files)

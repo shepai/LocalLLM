@@ -367,10 +367,21 @@ class _Handler(BaseHTTPRequestHandler):
             if mode and mode != chat.get("mode"):
                 store.set_mode(chat["id"], mode)
         mode = mode or chat.get("mode") or self.server.assistant.modes.default
+        last: Dict[str, Any] = next((m for m in reversed(chat.get("messages") or []) if m.get("role") == "assistant"), {})
+        run_mode = mode
+        if mode != "cad" and last.get("mode") == "design" and last.get("files_id") and wants_edit(question) \
+                and any(str(f.get("path", "")).lower().endswith(".stl") for f in last.get("files") or []):
+            run_mode = "cad"            # models found from chat: edit them with the 3D design tools
+        if run_mode == "cad" and wants_edit(question) and not any(f.path.lower().endswith(".stl") for f in inputs):
+            from .files import model_input
+            for name, stl_bytes in store.previous_models(chat, question):   # "make it bigger": edit the last model
+                f = model_input(f"F{len(inputs) + 1}", name, stl_bytes)
+                if f:
+                    inputs.append(f)
 
         job = self.server.jobs.create(chat["id"], question, mode, [f.path for f in inputs])
         job.add({"type": "chat", "chat_id": chat["id"], "job_id": job.id})
-        threading.Thread(target=self._run_job, args=(job, chat, question, history, effort, inputs, output, mode,
+        threading.Thread(target=self._run_job, args=(job, chat, question, history, effort, inputs, output, run_mode,
                                                      used_uploads), daemon=True).start()
         self._stream_job(job, 0)
 
@@ -513,6 +524,20 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             return self._send_json(400, {"error": str(e)})
         self._send_json(404, {"error": "not found"})
+
+
+EDIT_WORDS = re.compile(
+    r"\b(it|this|that|them|these|those|model\s*\d+|edit|change|modify|tweak|adjust|scale|resize|bigger|smaller|"
+    r"taller|shorter|wider|thinner|thicker|longer|hole|holes|cut|drill|add|remove|mirror|rotate|flip|hollow|split|"
+    r"chop|trim|merge|combine|engrave|emboss|text|fillet|chamfer|mount|base|stand)\b", re.I)
+
+
+def wants_edit(question: str) -> bool:
+    """A follow-up that sounds like it's about the model already made (not a fresh "design a cup")."""
+    low = question.lower()
+    if re.search(r"\b(new|another|different|from scratch|instead)\b", low) and not re.search(r"\bmodel\s*\d", low):
+        return False
+    return bool(EDIT_WORDS.search(low))
 
 
 def _snippet(question: str, answer: str) -> str:
