@@ -177,6 +177,9 @@ class ChatStore:
                 if m.get("files_id"):
                     self.delete_outputs(m["files_id"])
             self._path(chat_id).unlink(missing_ok=True)
+            if _ID.match(chat_id):
+                import shutil
+                shutil.rmtree(self.home / "workspaces" / chat_id, ignore_errors=True)   # its code folder too
             return True
 
     @staticmethod

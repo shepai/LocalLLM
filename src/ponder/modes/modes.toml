@@ -29,7 +29,8 @@ default = "chat"
 name = "Chat"
 description = "Everyday questions and conversation; researches when it needs to"
 effort = "low"
-tools = ["web"]
+# run: write and run Python (plus pip and venvs) in a project folder when asked to run, plot, install...
+tools = ["web", "run"]
 num_ctx = 8192
 prompt = ""
 
@@ -86,7 +87,7 @@ vision_model = "qwen3-vl:4b"   # 3.3 GB
 name = "Coding"
 description = "Writes, explains and fixes code; attach files or folders to work on them"
 effort = "medium"
-tools = ["web"]
+tools = ["web", "run"]
 prompt = """You are in coding mode. Give complete, runnable code with the imports it needs, follow
 the style of any attached code, explain briefly what changed and why, and point out anything
 you're unsure of rather than guessing an API."""

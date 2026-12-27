@@ -118,6 +118,8 @@ def _ask_parser() -> argparse.ArgumentParser:
     f.add_argument("-o", "--output", metavar="FOLDER",
                    help="let SHEP write files, saved into this folder")
     f.add_argument("--force", action="store_true", help="overwrite existing files in the output folder")
+    f.add_argument("-w", "--workspace", metavar="FOLDER",
+                   help="folder where SHEP writes and runs code (default: a new one in ~/.shep/workspaces)")
     _add_model_options(p)
     p.add_argument("--trace", metavar="FILE", help="save a JSON trace of every step and LLM call")
     p.add_argument("-q", "--quiet", action="store_true", help="hide progress")
@@ -201,6 +203,9 @@ def _check(cfg: Config) -> int:
                          else "numpy only: STL edits work on raw triangles; for solids and booleans: pip install manifold3d"
                          if pm.available else "numpy/manifold3d not found — for Python designs and STL editing: "
                          "pip install manifold3d numpy"))
+    from .runner import enabled as run_enabled
+    print("run code " + ("on: SHEP can write and run Python, pip and venvs in a project folder (SHEP_RUN_CODE=0 turns "
+                         "it off)" if run_enabled() else "off (SHEP_RUN_CODE=0)"))
     from .models_online import thingiverse_token
     print("models   finds existing models on Printables, " + ("Thingiverse (token set) " if thingiverse_token() else "")
           + "and web pages that link STL files")
@@ -317,7 +322,9 @@ def _cmd_ask(argv: List[str]) -> int:
         from .store import ChatStore
         result = assistant.ask(question, on_event=console.event, files=inputs,
                                output=bool(args.output), mode=args.mode, effort=None,
-                               on_token=console.token, personality=ChatStore().settings().get("personality"))
+                               on_token=console.token, personality=ChatStore().settings().get("personality"),
+                               workspace=__import__("pathlib").Path(args.workspace).expanduser()
+                               if args.workspace else None)
     except LLMError as e:
         console.clear()
         print(f"ponder: {e}", file=sys.stderr)

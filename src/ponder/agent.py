@@ -205,6 +205,7 @@ class Researcher:
         on_token: Optional[TokenHandler] = None,
         pymesh: Any = None,
         images: Any = None,
+        workspace: Any = None,
     ):
         self.config = config or Config()
         c = self.config
@@ -214,6 +215,7 @@ class Researcher:
         self._openscad = openscad         # OpenSCAD runner for 3D design mode (created lazily)
         self._pymesh = pymesh             # Python mesh-script runner for 3D design mode (created lazily)
         self._images = images             # image search for 3D design references (created lazily)
+        self.workspace = workspace        # folder (Path) where code runs; None = a new one per question
         self._refs: List[Any] = []        # reference pictures for this design
         self._breakdown: Dict[str, Any] = {}
         self.on_token = on_token          # on_token(text, reset): the final answer as it's written
@@ -716,6 +718,8 @@ class Researcher:
         original = question
         self.trace.log("effort", c.describe() + (", writing files" if output else ""))
 
+        if self._uses("run") and self._wants_run(original):
+            return self.run_code(original, start, history)
         if self._wants_existing(original) and (self._designs() and self._uses("models")
                                                or not self._designs() and self._about_3d(original, history)):
             return self.find_models(original, question, start, history)
@@ -1203,6 +1207,35 @@ class Researcher:
                               r"model|models|stl|stls|file|files)\b", low)
                     and re.search(r"\b(existing|online|internet|thingiverse|printables|download|ready[- ]made|"
                                   r"someone|already)\b", low))
+
+    _RUN = re.compile(r"\b(run|runs|running|execute|exec|plot|plots|graph|graphs|chart|charts|visuali[sz]e\w*|"
+                      r"venv|virtual ?env\w*|pip|install|pytest|test (it|this|them|that)|try it|benchmark|profile|"
+                      r"simulate|simulation|output|generate (an? |some )?(stl|csv|png|image|plot|data|file))\b", re.I)
+    _CODEY = re.compile(r"\b(python|code|script|scripts|program|\.py|venv|pip|plot|graph|chart|matplotlib|"
+                        r"numpy|pandas|csv|notebook|function|stl)\b|\.py\b", re.I)
+
+    def _wants_run(self, text: str) -> bool:
+        """Should this message run code? Coding mode: when it asks to run, plot, install, test...
+        Other modes: only when it's clearly about code as well."""
+        from .runner import enabled
+        if not enabled() or not self._RUN.search(text):
+            return False
+        if self.mode is not None and self.mode.id == "code":
+            return True
+        return bool(self._CODEY.search(text))
+
+    def run_code(self, original: str, start: float, history: Optional[List[Message]] = None) -> Result:
+        from .coder import commands_md, run_task
+        from .runner import Workspace, workspaces_root
+        root = self.workspace or workspaces_root() / ("run-" + _dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
+        ws = Workspace(root)
+        self.trace.log("code", f"working in {ws.root}")
+        answer, out, problems, runs = run_task(self, original, ws, start, history)
+        answer = answer + commands_md(runs) + f"\n\nThe project folder on your PC: `{ws.root}`"
+        elapsed = time.monotonic() - start
+        self.trace.log("done", f"{len(runs)} command(s), {len(out)} file(s) back, in {elapsed:.0f}s")
+        return Result(original, answer, "code", [], 0, [], [], {}, self.trace, self.config.effort, elapsed, out,
+                      [f.path for f in self.files], problems, self.mode.id if self.mode else "")
 
     def _about_3d(self, text: str, history: Optional[List[Message]] = None) -> bool:
         """In other modes: is this about a 3D model (now or in the last few messages)?"""

@@ -403,6 +403,7 @@ class _Handler(BaseHTTPRequestHandler):
                 output=output,
                 mode=mode,
                 personality=store.settings().get("personality"),
+                workspace=store.home / "workspaces" / chat["id"],      # code runs here, kept for the chat
             )
             payload = result.to_dict()
             if result.files:
@@ -604,6 +605,8 @@ def serve(assistant: Assistant, host: str = "127.0.0.1", port: int = 8000,
     if keep_days:
         httpd.store.content.days = max(1, keep_days)
     removed = httpd.store.content.clean()
+    from .runner import clean_workspaces
+    clean_workspaces(httpd.store.home / "workspaces", httpd.store.content.days)
     if removed:
         print(f"  cleared out {len(removed)} answer(s)' files older than {httpd.store.content.days} days",
               file=sys.stderr)
@@ -612,6 +615,7 @@ def serve(assistant: Assistant, host: str = "127.0.0.1", port: int = 8000,
         while True:
             time.sleep(6 * 3600)
             httpd.store.content.clean()
+            clean_workspaces(httpd.store.home / "workspaces", httpd.store.content.days)
     threading.Thread(target=daily_clean, daemon=True).start()
     name = assistant.persona.name
     local = f"http://localhost:{httpd.server_port}"

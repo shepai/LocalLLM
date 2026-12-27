@@ -212,6 +212,31 @@ effort, instructions (`prompt`) and tools (`web`, `papers`, `openscad`) for each
 own modes. Delete the file to go back to the defaults. A model you pass yourself (`--model`) beats
 the mode's.
 
+## Running code
+
+In coding mode (and in chat, when you ask about code), SHEP can write files and run them on your
+PC: "plot the attached CSV", "make a venv, install requests and test this script", "run my file and
+show me the STL it makes". It writes a script, runs it, reads the output or the traceback, fixes the
+problem (or `pip install`s the missing package) and runs it again, up to 10–40 steps depending on
+effort. Plots and pictures it saves show in the chat, STLs in the 3D viewer, and every new or changed
+file is in the download zip.
+
+- **Where:** each web chat gets its own project folder, `~/.shep/workspaces/<chat>`, so a follow-up
+  ("now add a legend") carries on with the same files. It's deleted with the chat, or after 30 days
+  untouched (`--keep-days`). In the terminal: `shep -w myfolder "..."`.
+- **What it may run:** `python` (scripts, `-c`, `-m`), `pip install|uninstall|list|show|freeze`,
+  `python -m venv`, and `pytest`. Nothing else, one command at a time (no pipes or `&&`), and every
+  path must stay inside the project folder.
+- **venv:** the first `pip install` makes `.venv` in the project folder, which can see SHEP's own
+  packages (numpy, matplotlib if you have it), so installs never touch SHEP's environment. After that,
+  `python` uses the venv.
+- **Limits:** 3 minutes per command (15 for pip), output trimmed for the model, API keys and tokens
+  removed from the environment, and plots save instead of opening windows.
+- **It isn't a sandbox.** The command list stops SHEP starting other programs, but a Python script can
+  do anything Python can on your PC, and SHEP doesn't ask before running. Turn it off with
+  `setx SHEP_RUN_CODE 0` (then restart), or remove `"run"` from a mode's `tools` in `modes.toml`.
+  Anyone with your access key can use it through the tunnel, so keep the key private.
+
 ## Speed
 
 Most of the time goes on the GPU, so SHEP tries hard to keep everything on it:

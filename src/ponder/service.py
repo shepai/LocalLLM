@@ -192,6 +192,7 @@ class Assistant:
         on_token: Optional[Any] = None,
         personality: Optional[Dict[str, Any]] = None,
         use_name: bool = True,
+        workspace: Optional[Any] = None,
     ) -> Result:
         """Run one question, waiting for a free slot first if needed.
         `effort` ("low" ... "extra") overrides the default effort for this question only.
@@ -226,6 +227,7 @@ class Assistant:
                 config, llm=self.llm, search=self.search, fetcher=self.fetcher,
                 persona=persona, on_event=on_event, mode=chat_mode,
                 papers=self.papers, openscad=self.openscad, pymesh=self.pymesh, images=self.images, on_token=on_token,
+                workspace=workspace,
             )
             result = researcher.run(question, history, files, output)
             for note in self.check_spill(None):

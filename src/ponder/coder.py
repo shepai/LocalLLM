@@ -1,0 +1,218 @@
+"""SHEP's run-code loop: write files, run Python / pip / venv commands, read the output, fix, repeat.
+
+The model answers each step with one JSON action. Results go back to it as the next message.
+At the end, files it made or changed come back as answer files: plots and pictures show in the
+chat, STLs in the 3D viewer, and everything is in the download zip.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+from .files import OutputFile
+from .runner import RunResult, Workspace, trim
+from .text import parse_json
+
+if TYPE_CHECKING:
+    from .agent import Researcher
+
+STEPS = {"low": 10, "medium": 18, "high": 28, "extra": 40}
+MAX_OUT_FILES, MAX_OUT_FILE, MAX_OUT_TOTAL = 40, 50_000_000, 200_000_000
+
+ACTIONS = ["write_file", "run", "read_file", "list_files", "finish"]
+ACTION_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "thought": {"type": "string"},
+        "action": {"type": "string", "enum": ACTIONS},
+        "path": {"type": "string"},
+        "content": {"type": "string"},
+        "command": {"type": "string"},
+        "answer": {"type": "string"},
+    },
+    "required": ["action"],
+}
+
+SYSTEM = """{voice}
+
+You work in a project folder on the user's PC, and you can write files there and run commands.
+Reply with ONE JSON object per turn, choosing one action:
+  {{"thought": "short plan", "action": "write_file", "path": "plot.py", "content": "<the whole file>"}}
+  {{"thought": "...", "action": "run", "command": "python plot.py"}}
+  {{"thought": "...", "action": "read_file", "path": "data.csv"}}
+  {{"thought": "...", "action": "list_files"}}
+  {{"thought": "...", "action": "finish", "answer": "<your reply to the user, in Markdown>"}}
+
+Commands you can run (one at a time, no pipes, '&&' or redirects):
+  python <script.py> [args]    python -c "..."    python -m <module>
+  pip install <packages>       (goes into the project's venv, made automatically; it can already see
+                                 numpy and other packages SHEP has)
+  python -m venv .venv         pytest [args]
+Nothing else runs (no ls, cd, git, npm). Paths are relative to the project folder.
+
+How to work:
+- Write a script with write_file, then run it. Keep scripts complete: write the whole file each time.
+- Plots: use matplotlib and save them, e.g. plt.savefig("results.png", dpi=150, bbox_inches="tight").
+  Never call plt.show(). Saved pictures are shown to the user automatically.
+- 3D models: write STL files (numpy-stl, trimesh, or plain binary STL from numpy). They're shown in a
+  3D viewer automatically.
+- If a command fails, read the error, fix the cause (change the file, or pip install the missing
+  package) and run again. Don't repeat a failing command unchanged.
+- Check the output really answers the task (numbers look sensible, the file exists).
+- Finish as soon as the task is done: say what you did, the key results (numbers, what the plot
+  shows), and the files' names. Don't paste whole files into the answer; they're attached.
+Today is {today}.{mode_prompt}"""
+
+
+def _clip_history(messages: List[Dict[str, Any]], budget_chars: int) -> List[Dict[str, Any]]:
+    """Keep the system message, the task and the latest steps; shorten older results first."""
+    total = sum(len(str(m.get("content", ""))) for m in messages)
+    if total <= budget_chars:
+        return messages
+    out = [dict(m) for m in messages]
+    for m in out[2:-4]:
+        c = str(m.get("content", ""))
+        if len(c) > 600:
+            m["content"] = c[:300] + "\n... [shortened] ...\n" + c[-200:]
+    while sum(len(str(m.get("content", ""))) for m in out) > budget_chars and len(out) > 6:
+        del out[2:4]          # oldest step (assistant action + its result)
+    return out
+
+
+def describe_action(step: Dict[str, Any]) -> str:
+    a = step.get("action")
+    if a == "write_file":
+        return f"writing {step.get('path')}"
+    if a == "run":
+        return f"$ {step.get('command')}"
+    if a == "read_file":
+        return f"reading {step.get('path')}"
+    return str(a)
+
+
+def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
+             history: Optional[List[Dict[str, str]]] = None) -> Tuple[str, List[OutputFile], List[str], List[RunResult]]:
+    """Returns (answer, output files, problems, commands run)."""
+    c = r.config
+    problems: List[str] = []
+    # attached files go into the folder, so scripts can open them
+    put = []
+    for f in r.files:
+        try:
+            if f.data is not None:
+                ws.put(f.path, f.data)
+            else:
+                ws.write(f.path, f.text)
+            put.append(f.path)
+        except (ValueError, OSError) as e:
+            problems.append(f"Couldn't copy {f.path} into the project folder: {e}")
+    before = ws.files()          # after copying attachments in: only what the work makes or changes comes back
+    system = SYSTEM.format(voice=r.persona.voice(), today=r._today(), mode_prompt=r._mode_prompt())
+    recent = "\n".join(f"{m.get('role')}: {str(m.get('content', ''))[:500]}" for m in (history or [])[-4:])
+    task = (f"Task: {original}\n\n"
+            + (f"Earlier in this chat:\n{recent}\n\n" if recent else "")
+            + (f"Attached files (now in the folder): {', '.join(put)}\n\n" if put else "")
+            + f"Files in the project folder:\n{ws.listing()}")
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": system}, {"role": "user", "content": task}]
+    model = c.model_for("writer")
+    steps = STEPS.get(c.effort, 18)
+    answer = ""
+    seen: Dict[str, int] = {}
+    budget = max(12_000, int(getattr(c, "num_ctx", 8192) * 2.6))
+    opts = r._llm_options()
+    if opts:
+        opts["max_tokens"] = 4096
+    bad_json = 0
+    for i in range(steps):
+        resp = r.llm.chat(model, _clip_history(messages, budget), temperature=0.2, schema=ACTION_SCHEMA,
+                          think=False, **opts)
+        text = re.sub(r"<think>.*?</think>", "", resp.content or "", flags=re.S).strip()
+        step = parse_json(text)
+        if not isinstance(step, dict) or step.get("action") not in ACTIONS:
+            bad_json += 1
+            r.trace.log("code", "the model's reply wasn't a valid action: asking again")
+            if bad_json >= 3:
+                problems.append("The model stopped giving valid actions.")
+                break
+            messages += [{"role": "assistant", "content": text[:2000]},
+                         {"role": "user", "content": "That wasn't one valid JSON action. Reply with one JSON object."}]
+            continue
+        messages.append({"role": "assistant", "content": json.dumps(step)[:20_000]})
+        action = step["action"]
+        r.trace.log("code", describe_action(step))
+        if action == "finish":
+            answer = str(step.get("answer") or "").strip()
+            break
+        if action == "write_file":
+            try:
+                result = ws.write(str(step.get("path") or ""), str(step.get("content") or ""))
+            except (ValueError, OSError) as e:
+                result = f"Couldn't write: {e}"
+        elif action == "read_file":
+            try:
+                result = ws.read(str(step.get("path") or ""))
+            except ValueError as e:
+                result = f"Couldn't read: {e}"
+        elif action == "list_files":
+            result = ws.listing()
+        else:
+            command = str(step.get("command") or "").strip()
+            run = ws.run(command)
+            result = run.summary()
+            r.trace.log("code", ("not run: " + run.refused) if run.refused else
+                        (f"exit {run.code} in {run.seconds:.1f}s" if run.code is not None else "timed out"))
+            key = command + "\n" + run.output[-300:]
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] >= 3:
+                result += ("\n\nYou've run this three times with the same result. Change something, or finish "
+                           "and explain what's blocking.")
+        left = steps - i - 1
+        note = f"\n\n({left} step{'s' if left != 1 else ''} left.)" if left <= 3 else ""
+        messages.append({"role": "user", "content": "Result:\n" + trim(result, 8000) + note})
+    if not answer:
+        r.trace.log("code", "out of steps: writing up where it got to")
+        messages.append({"role": "user", "content": "Stop here. Reply with the finish action: say what you did, "
+                                                    "what worked, and what's left."})
+        resp = r.llm.chat(model, _clip_history(messages, budget), temperature=0.2, schema=ACTION_SCHEMA,
+                          think=False, **opts)
+        got = parse_json(resp.content or "")
+        answer = str(got.get("answer") or "").strip() if isinstance(got, dict) else ""
+        answer = answer or "I ran out of steps before finishing. The files so far are attached."
+    return answer, collect(ws, before, problems), problems, list(ws.log)
+
+
+def collect(ws: Workspace, before: Dict[str, Tuple[int, float]], problems: List[str]) -> List[OutputFile]:
+    """Files made or changed during this message."""
+    now = ws.files()
+    changed = [p for p, st in now.items() if p not in before or before[p] != st]
+    changed.sort(key=lambda p: (not p.lower().endswith((".png", ".jpg", ".jpeg", ".stl")), p))
+    out: List[OutputFile] = []
+    total = 0
+    for p in changed:
+        size = now[p][0]
+        if len(out) >= MAX_OUT_FILES or size > MAX_OUT_FILE or total + size > MAX_OUT_TOTAL:
+            problems.append(f"{p} wasn't attached (too big or too many files): it's in the project folder.")
+            continue
+        raw = (ws.root / p).read_bytes()
+        total += size
+        if p.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".stl", ".3mf", ".zip", ".pdf", ".npy", ".npz",
+                               ".pkl", ".pt", ".xlsx")) or b"\x00" in raw[:4096]:
+            out.append(OutputFile(p, data=raw))
+        else:
+            out.append(OutputFile(p, raw.decode("utf-8", errors="replace")))
+    return out
+
+
+def commands_md(runs: List[RunResult]) -> str:
+    if not runs:
+        return ""
+    lines = []
+    for x in runs[-12:]:
+        status = "not run" if x.refused else ("ok" if x.ok else ("timed out" if x.code is None else f"exit {x.code}"))
+        lines.append(f"- `{x.command[:120]}`: {status}")
+    more = f"\n- ... and {len(runs) - 12} earlier" if len(runs) > 12 else ""
+    return "\n\n**Commands I ran**\n" + "\n".join(lines) + more
+
+
+__all__ = ["run_task", "commands_md", "collect", "ACTION_SCHEMA"]
