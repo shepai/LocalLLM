@@ -157,6 +157,86 @@ def _flat(items: Iterable) -> Iterable:
             yield s
 
 
+# --- bodies from outlines and cross-sections ----------------------------------------------------
+def _span(*outlines) -> float:
+    pts = [abs(float(c)) for o in outlines if o for p in o for c in p]
+    return 4 * max(pts or [10.0]) + 10
+
+
+def silhouette(side, top, front=None):
+    """Body from outlines: side = [(x, z), ...] (length along X, height up Z), top = [(x, y), ...]
+    (seen from above), optional front = [(y, z), ...] (seen from the front). Keeps what's inside all
+    of them. Great for vehicles, animals, furniture and tools: anything with a clear outline."""
+    _need()
+    big = _span(side, top, front)
+    s = _extrude(CrossSection([_ccw(side)]), big).rotate((90.0, 0.0, 0.0)).translate((0.0, big / 2, 0.0))
+    t_ = _extrude(CrossSection([_ccw(top)]), big).translate((0.0, 0.0, -big / 2))
+    body = s ^ t_
+    if front is not None and len(front) > 2:
+        f = _extrude(CrossSection([_ccw(front)]), big).rotate((90.0, 0.0, 90.0)).translate((-big / 2, 0.0, 0.0))
+        body = body ^ f
+    return body
+
+
+def _resample(outline, n: int) -> np.ndarray:
+    """An outline as n points evenly spaced along its edge, counter-clockwise, starting nearest the bottom."""
+    pts = np.asarray(_ccw(outline), dtype=np.float64)
+    closed = np.vstack([pts, pts[:1]])
+    seg = np.linalg.norm(np.diff(closed, axis=0), axis=1)
+    dist = np.concatenate([[0.0], np.cumsum(seg)])
+    start = int(np.argmin(pts[:, 1] * 1e6 + pts[:, 0]))       # lowest point, then leftmost
+    target = (dist[start] + np.linspace(0, dist[-1], n, endpoint=False)) % dist[-1]
+    out = np.empty((n, 2))
+    for k in (0, 1):
+        out[:, k] = np.interp(target, dist, closed[:, k])
+    return out
+
+
+def loft_mesh(sections, n: int = 64):
+    """Vertices and faces of a skin through cross-sections [(x, [(y, z), ...]), ...] along X."""
+    secs = sorted(((float(x), outline) for x, outline in sections), key=lambda s: s[0])
+    if len(secs) < 2:
+        raise ValueError("loft needs at least two cross-sections")
+    rings = [np.column_stack([np.full(n, x), _resample(o, n)]) for x, o in secs]
+    verts = np.vstack(rings + [np.array([[secs[0][0], *rings[0][:, 1:].mean(0)]]),
+                               np.array([[secs[-1][0], *rings[-1][:, 1:].mean(0)]])])
+    tri_list: List[Tuple[int, int, int]] = []
+    for r in range(len(rings) - 1):
+        a, b = r * n, (r + 1) * n
+        for i in range(n):
+            j = (i + 1) % n
+            tri_list += [(a + i, b + j, b + i), (a + i, a + j, b + j)]
+    c0, c1 = len(verts) - 2, len(verts) - 1
+    last = (len(rings) - 1) * n
+    for i in range(n):
+        j = (i + 1) % n
+        tri_list += [(c0, j, i), (c1, last + i, last + j)]
+    faces = np.array(tri_list, dtype=np.int64)
+    tris = verts[faces]
+    vol = np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])).sum()
+    if vol < 0:
+        faces = faces[:, ::-1]
+    return verts, faces
+
+
+def loft(sections, n: int = 64):
+    """Smooth body through cross-sections along X: sections = [(x, [(y, z), ...]), ...], each the
+    outline seen from the front at that x (any shape; they're matched up point by point)."""
+    _need()
+    verts, faces = loft_mesh(sections, n)
+    return Manifold(_Mesh(vert_properties=np.ascontiguousarray(verts, dtype=np.float32),
+                          tri_verts=np.ascontiguousarray(faces, dtype=np.uint32)))
+
+
+def wheel_set(wheelbase: float, track: float, d: float, w: float, x0: float = 0.0, z: Optional[float] = None,
+              fn: int = FN):
+    """Four wheels for a vehicle running along X: axles at x0 and x0 + wheelbase, wheel centres
+    track apart side to side, at height z (default: touching z = 0). Axles run along Y."""
+    zc = d / 2 if z is None else z
+    wheel = cylinder(w, d=d, center=True, fn=fn).rotate((90.0, 0.0, 0.0))
+    return union(*[wheel.translate((x, y, zc)) for x in (x0, x0 + wheelbase) for y in (-track / 2, track / 2)])
+
+
 # --- placing and patterns ---------------------------------------------------------------
 def move(shape, x: float = 0, y: float = 0, z: float = 0):
     return shape.translate((float(x), float(y), float(z)))
@@ -326,4 +406,4 @@ __all__ = ["box", "cube", "cylinder", "cone", "sphere", "torus", "tube", "rounde
            "revolve", "hull", "hull_points", "union", "difference", "intersection", "move", "turn",
            "linear_array", "circular_array", "bounds", "size", "volume", "on_plate", "center_xy",
            "keep_above", "keep_below", "info", "load_triangles", "triangles_to_mesh", "load_stl",
-           "save_mesh", "save_triangles", "save", "math", "np", "FN"]
+           "save_mesh", "save_triangles", "save", "silhouette", "loft", "loft_mesh", "wheel_set", "math", "np", "FN"]

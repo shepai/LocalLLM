@@ -79,7 +79,14 @@ class ChatStore:
     def __init__(self, home: Optional[Union[str, Path]] = None):
         self.home = Path(home).expanduser() if home else default_home()
         self.chats_dir = self.home / "chats"
-        self.files_dir = self.home / "files"
+        self.files_dir = self.home / "files"          # older versions kept answers' files here
+        from .content import ContentStore
+        self.content = ContentStore(self.home)
+        if self.files_dir.is_dir():
+            try:
+                self.content.migrate_legacy(self.files_dir)
+            except OSError:
+                pass
         self._lock = threading.RLock()
 
     # -- settings ------------------------------------------------------------------
@@ -179,22 +186,32 @@ class ChatStore:
                 for m in (chat or {}).get("messages", []) if m.get("role") in ("user", "assistant")]
 
     # -- written files -------------------------------------------------------------
-    def save_outputs(self, files: Sequence[OutputFile]) -> str:
+    def save_outputs(self, files: Sequence[OutputFile], chat_id: Optional[str] = None) -> str:
+        """Save an answer's files in ~/.shep/user-content/<chat>/<id>/ (plus a zip of them all when
+        there's more than one) and log them in user-content/index.csv. Kept for 30 days."""
         oid = secrets.token_urlsafe(16)  # unguessable: the link itself is the permission
-        root = self.files_dir / oid
+        root = self.content.folder_for(oid, chat_id)
+        written = []
         for f in files:
             rel = safe_relpath(f.path)
             if rel:
                 target = root / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(f.as_bytes())
+                data = f.as_bytes()
+                target.write_bytes(data)
+                written.append((rel, data))
+        self.content.add(oid, chat_id, written)
         return oid
+
+    def outputs_path(self, oid: str) -> Optional[Path]:
+        """The folder an answer's files are in (None once they've been cleared out)."""
+        return self.content.find(oid)
 
     def load_outputs(self, oid: str) -> Optional[List[OutputFile]]:
         if not _ID.match(oid or ""):
             return None
-        root = self.files_dir / oid
-        if not root.is_dir():
+        root = self.content.find(oid)
+        if root is None or not root.is_dir():
             return None
         out = []
         for p in sorted(root.rglob("*")):
@@ -208,4 +225,4 @@ class ChatStore:
 
     def delete_outputs(self, oid: str) -> None:
         if _ID.match(oid or ""):
-            shutil.rmtree(self.files_dir / oid, ignore_errors=True)
+            self.content.remove(oid, "deleted with its chat")

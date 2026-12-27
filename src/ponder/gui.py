@@ -171,8 +171,7 @@ class GuiController:
         if message.get("files_folder") and Path(message["files_folder"]).exists():
             return Path(message["files_folder"])
         if message.get("files_id"):
-            p = self.store.files_dir / message["files_id"]
-            return p if p.exists() else None
+            return self.store.outputs_path(message["files_id"])
         return None
 
     # -- asking ------------------------------------------------------------------------
@@ -220,13 +219,13 @@ class GuiController:
             )
             folder = None
             files_id = None
+            if chat is None:
+                chat = self.store.create(question, mode=mode_id)
             if result.files:
                 folder = answer_folder(self.output_root, question)
                 result.save_files(str(folder))
-                files_id = self.store.save_outputs(result.files)  # so the web page can offer them too
+                files_id = self.store.save_outputs(result.files, chat["id"])  # the web page can offer them too
                 self.last_folder = folder
-            if chat is None:
-                chat = self.store.create(question, mode=mode_id)
             self.store.append(chat["id"], [
                 {"role": "user", "content": question, "attachments": [self.label(p) for p in paths]},
                 {"role": "assistant", "content": result.answer, "mode": result.mode,

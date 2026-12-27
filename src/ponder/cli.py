@@ -427,6 +427,8 @@ def _cmd_serve(argv: List[str]) -> int:
                    help="another site that may connect (repeatable)")
     p.add_argument("--concurrent", type=int, default=1, help="questions run at once (default 1)")
     p.add_argument("--max-upload-mb", type=int, default=200, help="largest file the page can attach (default %(default)s MB)")
+    p.add_argument("--keep-days", type=int, default=None,
+                   help="days to keep the files SHEP writes before clearing them out (default 30, or SHEP_KEEP_DAYS)")
     p.add_argument("-q", "--quiet", action="store_true", help="don't log each request")
     _add_model_options(p)
     args = p.parse_args(argv)
@@ -437,7 +439,8 @@ def _cmd_serve(argv: List[str]) -> int:
     try:
         serve(assistant, args.host, args.port, args.token, args.quiet,
               site=None if args.no_site else args.site, origins=args.allow_origin,
-              tunnel=args.tunnel, new_key=args.new_key, max_upload_mb=args.max_upload_mb)
+              tunnel=args.tunnel, new_key=args.new_key, max_upload_mb=args.max_upload_mb,
+              keep_days=args.keep_days)
     except OSError as e:
         print(f"Couldn't start the server on port {args.port}: {e}. Is SHEP already running? "
               f"Try --port {args.port + 1}.", file=sys.stderr)

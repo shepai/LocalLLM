@@ -1220,6 +1220,13 @@ class Researcher:
             if isinstance(p, dict):
                 lines.append(f"- {p.get('name', '?')}: {p.get('shape', '?')}, {p.get('size', '?')}, at "
                              f"{p.get('position', '?')}" + (f", attached to {p['attaches_to']}" if p.get("attaches_to") else ""))
+        for key, label in (("side_outline", "Side outline [x along length 0-1, z up 0-1]"),
+                           ("top_outline", "Top outline [x along length 0-1, y across -0.5-0.5]")):
+            pts = [p for p in bd.get(key) or [] if isinstance(p, list) and len(p) == 2
+                   and all(isinstance(c, (int, float)) for c in p)]
+            if len(pts) >= 4:
+                lines.append(f"{label}, from the pictures; scale to the real size and use for silhouette(): "
+                             + json.dumps([[round(a, 2), round(b, 2)] for a, b in pts[:24]]))
         if bd.get("details"):
             lines.append("Details: " + "; ".join(map(str, bd["details"][:8])))
         if bd.get("unclear"):

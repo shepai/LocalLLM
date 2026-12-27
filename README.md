@@ -151,7 +151,19 @@ standoffs 30 mm apart; a slot down the middle"), use high effort, and iterate in
 (a torus needs `rotate_extrude`, so they fake it with cylinders). SHEP gives the model tested,
 parametric building blocks to call instead: `torus`, `tube` (washer/pipe), `rounded_box`,
 `rounded_cube`, `enclosure` + `lid`, `hex_nut`, `hex_prism`, `screw_hole`, `standoff`, `cone`,
-`pyramid`, `dome`, `capsule`, `l_bracket`, `wedge`, `spring`, `star` and `text_plate`. They're in
+`pyramid`, `dome`, `capsule`, `l_bracket`, `wedge`, `spring`, `star` and `text_plate`, plus three
+for complex shapes:
+
+- `silhouette(side, top, front)`: the body is whatever is inside its side view, top view and
+  (optionally) front view, each given as a list of points. Small models are much better at
+  writing three 2D outlines than at 3D geometry, and it gets vehicles, animals, furniture and
+  tools recognisably right. The reference-picture step can trace the outlines from photos.
+- `loft(sections)`: a smooth skin through cross-sections along the length (fuselages, hulls,
+  bottles, streamlined bodies).
+- `wheel_set(wheelbase, track, d, w)`: four wheels with their axles the right way round; subtract
+  a slightly bigger set first to cut the wheel arches.
+
+The Python helpers have the same three (`silhouette`, `loft`, `wheel_set`). They're in
 `src/ponder/cad_shapes/shep_shapes.scad`. The final `.scad` includes copies of the modules it
 uses, so it opens in OpenSCAD on its own.
 
@@ -347,6 +359,15 @@ Opening the address itself (`http://localhost:8000/#key=...`) gives the same pag
   (no account; install with `winget install --id Cloudflare.cloudflared` and open a new terminal).
   The https address works from anywhere, and it changes each time the tunnel starts. Anyone without
   the key gets nothing.
+
+**Where written files go.** When SHEP writes files (tick **SHEP can write files**), each answer's
+files are saved on the PC in `~/.shep/user-content/<chat>/<id>/`, and an answer with more than one
+file also gets `<id>.zip` with everything in its folders, which **⬇ Download everything (.zip)**
+hands you. `~/.shep/user-content/index.csv` logs every answer's files: chat, when written, when
+they expire, how many, how big, and whether they're still there. After 30 days they're deleted
+(the row stays, marked "deleted" with the date), and empty chat folders go too. Change the period
+with `shep serve --keep-days 60` or `SHEP_KEEP_DAYS`. The page shows "Kept on your PC until …"
+under each set of files.
 
 **Notifications and picking up where you left off.** Every answer runs as a job on the server,
 and carries on whether or not a page is watching. If you switch tabs, lock your phone or refresh,

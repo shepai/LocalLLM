@@ -252,3 +252,36 @@ def test_best_model_per_role_not_whole_tiers():
     # nothing downloaded: ask for the full models
     r = resolve(chat, [])
     assert r.tier == "missing" and r.missing == ["qwen3:14b", "qwen3:8b"]
+
+
+def test_outline_and_loft_building_blocks():
+    import json as _json
+    from ponder.cad import library
+    from ponder.cad_plan import compile_plan
+    from ponder.prompts import CAD_PARTS_SYSTEM
+    for name in ("silhouette", "loft", "wheel_set"):
+        assert name in library()
+    # the toy-car example in the prompt is a valid plan that compiles
+    raw = CAD_PARTS_SYSTEM.split('"a toy car 120 mm long" ->\n', 1)[1].split("\n\nIf the part", 1)[0]
+    plan = _json.loads(raw.replace("{{", "{").replace("}}", "}"))
+    code, warnings = compile_plan(plan)
+    assert not warnings and "silhouette(side = [[0, 8], [8, 4]" in code and "wheel_set(wheelbase = 76" in code
+    assert code.count("difference()") == 1
+
+
+def test_loft_mesh_is_closed_and_measures_right():
+    import importlib.util
+    from collections import Counter
+    from ponder.mesh import HELPER, mesh_stats
+    spec = importlib.util.spec_from_file_location("shep_mesh_t", HELPER)
+    sm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sm)
+    sq = [(-10, 0), (10, 0), (10, 20), (-10, 20)]
+    v, f = sm.loft_mesh([(0, sq), (50, sq)])
+    size, vol, n, _ = mesh_stats(v[f])
+    assert size == (50.0, 20.0, 20.0) and abs(vol - 20000) < 1e-6
+    circle = [(10 * np.cos(a), 10 + 10 * np.sin(a)) for a in np.linspace(0, 2 * np.pi, 400, endpoint=False)]
+    v, f = sm.loft_mesh([(60, sq), (0, circle), (30, sq)], n=48)       # any order, mixed outlines
+    edges = Counter(tuple(sorted(e)) for t in f for e in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])))
+    assert set(edges.values()) == {2}                                  # watertight
+    assert mesh_stats(v[f])[1] > 0

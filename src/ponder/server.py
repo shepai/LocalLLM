@@ -196,6 +196,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "traits": a.persona.describe_traits(),
                 "jobs": True, "push": self.server.pusher.available,
                 "uploads": True, "max_upload_mb": self.server.max_upload_mb,
+                "keep_days": self.server.store.content.days,
             })
         if not path.startswith("/api/"):
             return self._send_json(404, {"error": "not found"})
@@ -229,11 +230,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _send_output(self, rest: str) -> None:
         store = self.server.store
+        oid = rest[:-4] if rest.endswith(".zip") and "/" not in rest else rest.partition("/")[0]
+        gone = store.content.expired(oid)
+        if gone:
+            return self._send_json(410, {"error": f"these files were removed on {gone.get('deleted', '')[:10]} "
+                                                  f"(SHEP keeps written files for {store.content.days} days)"})
         if rest.endswith(".zip") and "/" not in rest:
-            files = store.load_outputs(rest[:-4])
+            ready = store.content.zip_for(oid)
+            if ready is not None:
+                return self._send_bytes(ready.read_bytes(), "application/zip", f"shep-{oid[:8]}.zip")
+            files = store.load_outputs(oid)
             if not files:
                 return self._send_json(404, {"error": "unknown files"})
-            return self._send_bytes(zip_outputs(files), "application/zip", "shep-files.zip")
+            return self._send_bytes(zip_outputs(files), "application/zip", f"shep-{oid[:8]}.zip")
         oid, _, rel = rest.partition("/")
         wanted = safe_relpath(rel)
         match = [f for f in store.load_outputs(oid) or [] if f.path == wanted]
@@ -386,12 +395,14 @@ class _Handler(BaseHTTPRequestHandler):
             )
             payload = result.to_dict()
             if result.files:
-                payload["files_id"] = store.save_outputs(result.files)
+                payload["files_id"] = store.save_outputs(result.files, chat["id"])
+                payload["files_expires"] = store.content.expires(payload["files_id"])
             store.append(chat["id"], [
                 {"role": "user", "content": question, "attachments": [f.path for f in inputs]},
                 {"role": "assistant", "content": result.answer, "sources": payload["sources"],
                  "files": [{"path": f["path"], "size": f["size"]} for f in payload["files"]],
-                 "files_id": payload.get("files_id"), "file_problems": result.file_problems,
+                 "files_id": payload.get("files_id"), "files_expires": payload.get("files_expires"),
+                 "file_problems": result.file_problems,
                  "bibtex": payload["bibtex"], "effort": result.effort, "elapsed": payload["elapsed"],
                  "mode": result.mode, "chat_mode": mode},
             ])
@@ -553,7 +564,7 @@ class PonderHTTPServer(ThreadingHTTPServer):
 def serve(assistant: Assistant, host: str = "127.0.0.1", port: int = 8000,
           token: Optional[str] = None, quiet: bool = False, store: Optional[ChatStore] = None,
           site: Optional[str] = None, origins: Iterable[str] = (), tunnel: bool = False,
-          new_key: bool = False, max_upload_mb: int = UPLOAD_MB) -> None:
+          new_key: bool = False, max_upload_mb: int = UPLOAD_MB, keep_days: Optional[int] = None) -> None:
     """Run the server. With a site (https://shepai.github.io by default from the CLI), pages there may
     use it from your browser, and an access key is made (and kept in ~/.shep/server_key) if none is given."""
     from .share import Tunnel, TunnelError, banner, lan_ip, load_key, site_origin
@@ -565,6 +576,18 @@ def serve(assistant: Assistant, host: str = "127.0.0.1", port: int = 8000,
         token = load_key(store.home, new=new_key)
     httpd = PonderHTTPServer((host, port), assistant, token, quiet, store, allowed)
     httpd.max_upload_mb = max(1, max_upload_mb)
+    if keep_days:
+        httpd.store.content.days = max(1, keep_days)
+    removed = httpd.store.content.clean()
+    if removed:
+        print(f"  cleared out {len(removed)} answer(s)' files older than {httpd.store.content.days} days",
+              file=sys.stderr)
+
+    def daily_clean() -> None:
+        while True:
+            time.sleep(6 * 3600)
+            httpd.store.content.clean()
+    threading.Thread(target=daily_clean, daemon=True).start()
     name = assistant.persona.name
     local = f"http://localhost:{httpd.server_port}"
     lan = None
@@ -584,6 +607,8 @@ def serve(assistant: Assistant, host: str = "127.0.0.1", port: int = 8000,
     print(banner(name, local, token, site, lan=lan, public=public, lan_hint=not network,
                  tunnel_hint=not tunnel), file=sys.stderr)
     print(f"\n  chats and settings are saved in {httpd.store.home}", file=sys.stderr)
+    print(f"  files SHEP writes are kept {httpd.store.content.days} days in {httpd.store.content.root} "
+          f"(list: index.csv)", file=sys.stderr)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

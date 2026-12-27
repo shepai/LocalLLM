@@ -172,6 +172,9 @@ Get the basic shape right first:
 - dome, bowl, half sphere -> dome(); pill -> capsule(); nut -> hex_nut(); bracket -> l_bracket()
 - screw holes -> difference() {{ part(); translate([x, y, 0]) screw_hole(...); }}
 - anything round in profile (vase, knob, wheel, bottle) -> rotate_extrude() of a 2D profile
+- vehicles, animals, furniture, tools, anything with a clear outline -> silhouette(side, top, front):
+  write its side view, top view (and front view) as point lists, then add wheels (wheel_set) or
+  cut details. Smooth long bodies (fuselage, boat hull, bottle, nose cone) -> loft(sections)
 - Start the code with a comment naming the shape and how it's built, e.g. // torus: torus(R = 30, r = 8)"""
 
 CAD_RULES = """OpenSCAD rules:
@@ -294,6 +297,11 @@ How a plan works:
   To cut right through, make the cutter taller than the part and start it below z = 0.
 - Use the most direct shape: a ring / donut / torus is ONE torus part; a washer is ONE tube
   part; a box with a lid is an enclosure plus a lid placed beside it.
+- Objects with a clear outline (vehicles, animals, furniture, tools): ONE silhouette part for the
+  body. Write its side view as [x, z] points, its top view as [x, y] points (and its front view as
+  [y, z] points), all in mm, going round each outline in order. Length runs along X, width along
+  Y (centred on y = 0), height up Z. Then add or subtract details: wheel_set for wheels, boxes or
+  cylinders cut away for windows, arches and holes. Smooth long bodies: loft(sections).
 
 Examples:
 "a torus 60 mm across, 10 mm thick" ->
@@ -307,6 +315,16 @@ Examples:
            {{"op": "subtract", "shape": "screw_hole", "params": {{"d": 3.2, "h": "t"}}, "at": [15, 15, 0]}},
            {{"op": "subtract", "shape": "screw_hole", "params": {{"d": 3.2, "h": "t"}}, "at": [-15, -15, 0]}}],
  "summary": "40 x 40 x 3 mm plate with two M3 holes"}}
+
+"a toy car 120 mm long" ->
+{{"buildable": true, "name": "toy_car", "variables": {{"L": 120, "W": 50, "wd": 26}},
+ "parts": [{{"op": "add", "shape": "silhouette", "params": {{
+     "side": [[0, 8], [8, 4], [112, 4], [120, 10], [118, 22], [80, 26], [62, 40], [30, 40], [14, 26], [0, 22]],
+     "top": [[0, -20], [10, -25], [110, -25], [120, -18], [120, 18], [110, 25], [10, 25], [0, 20]],
+     "front": [[-25, 4], [25, 4], [25, 24], [16, 40], [-16, 40], [-25, 24]]}}}},
+   {{"op": "subtract", "shape": "wheel_set", "params": {{"wheelbase": 76, "track": 50, "d": 30, "w": 10, "x0": 22, "z": 11}}}},
+   {{"op": "add", "shape": "wheel_set", "params": {{"wheelbase": 76, "track": 44, "d": "wd", "w": 8, "x0": 22}}}}],
+ "summary": "toy car body from side/top/front outlines, wheel arches cut, four wheels"}}
 
 If the part can't sensibly be made from these shapes (organic, sculpted or very detailed), reply
 {{"buildable": false, "parts": []}} and SHEP will write the code another way.
@@ -336,7 +354,12 @@ How solids work (manifold3d Manifold objects, exact booleans):
 - s.translate((x, y, z)), s.rotate((rx, ry, rz)) in degrees about the origin, s.scale((sx, sy, sz)),
   s.mirror((nx, ny, nz)). These return new solids.
 - Cut holes with cylinders a little longer than the material (e.g. h + 1, moved down 0.5) so no skin
-  is left. Rounded/organic forms: hull() of spheres and cylinders, revolve() a profile, or
+  is left.
+- Objects with a clear outline (vehicles, animals, furniture, tools): build the body with
+  silhouette(side, top, front) from point lists of its side view [(x, z)], top view [(x, y)] and
+  front view [(y, z)], length along X, centred on y = 0. Then cut wheel arches and windows, and add
+  wheel_set(...) or other parts. Smooth long bodies: loft([(x, [(y, z), ...]), ...]) through
+  cross-sections. Rounded/organic forms: hull() of spheres and cylinders, revolve() a profile, or
   polygon_extrude() an outline. Patterns: for loops, linear_array(), circular_array().
 - Raw surfaces (lofts, lattices, maths-defined shapes) can be built with numpy as vertices and faces
   and saved with save_mesh(vertices, faces). Keep them closed and consistently wound.
@@ -411,6 +434,10 @@ it from simple solids. Work from what the pictures show, not from guesses about 
   it sits (centre, top, front, left side, wrapped around the middle, ...), and what it attaches to.
 - details: smaller features worth adding (holes, slots, grooves, a lens, ridges, text).
 - unclear: anything the pictures don't show (the back, the inside, exact sizes).
+- side_outline / top_outline: if a picture shows the object side-on or from above, trace its
+  outline as 8 to 16 points going round it, as fractions of its length (0 to 1, front to back)
+  and of its height (0 to 1, bottom to top) or width (-0.5 to 0.5). Leave them out if no picture
+  shows that view.
 If the pictures disagree, follow the clearest one. Be concrete and literal."""
 
 CAD_BREAKDOWN_SCHEMA = {
@@ -426,6 +453,8 @@ CAD_BREAKDOWN_SCHEMA = {
             "required": ["name", "shape", "size", "position"]}},
         "details": {"type": "array", "items": {"type": "string"}},
         "unclear": {"type": "array", "items": {"type": "string"}},
+        "side_outline": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+        "top_outline": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
     },
     "required": ["overall", "parts"],
 }

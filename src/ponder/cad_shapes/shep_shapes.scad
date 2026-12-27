@@ -150,3 +150,40 @@ module text_plate(txt = "SHEP", size = 10, depth = 1.5, plate = [60, 20, 3], r =
             text(txt, size = size, halign = "center", valign = "center");
     }
 }
+
+// Body from outlines: side = [[x, z], ...] (length along X, height up Z), top = [[x, y], ...]
+// (seen from above), optional front = [[y, z], ...] (seen from the front). Keeps only what's inside
+// all of them. Great for vehicles, animals, furniture, tools: anything with a clear outline.
+module silhouette(side = [[0, 0], [100, 0], [100, 30], [0, 30]], top = [[0, -20], [100, -20], [100, 20], [0, 20]], front = []) {
+    big = 4 * max([for (p = concat(side, top, front)) max(abs(p[0]), abs(p[1]))]) + 10;
+    if (len(front) > 2) {
+        intersection() {
+            rotate([90, 0, 0]) linear_extrude(height = big, center = true) polygon(side);
+            translate([0, 0, -big / 2]) linear_extrude(height = big) polygon(top);
+            rotate([90, 0, 90]) linear_extrude(height = big, center = true) polygon(front);
+        }
+    } else {
+        intersection() {
+            rotate([90, 0, 0]) linear_extrude(height = big, center = true) polygon(side);
+            translate([0, 0, -big / 2]) linear_extrude(height = big) polygon(top);
+        }
+    }
+}
+
+// Smooth body through cross-sections along X: sections = [[x, [[y, z], ...]], ...], each outline
+// seen from the front at that x. Hulls each neighbouring pair, so outlines should be convex.
+module loft(sections = [[0, [[-10, 0], [10, 0], [10, 10], [-10, 10]]], [50, [[-15, 0], [15, 0], [15, 20], [-15, 20]]]]) {
+    for (i = [0 : len(sections) - 2])
+        hull() {
+            translate([sections[i][0], 0, 0]) rotate([90, 0, 90]) linear_extrude(height = 0.01) polygon(sections[i][1]);
+            translate([sections[i + 1][0], 0, 0]) rotate([90, 0, 90]) linear_extrude(height = 0.01) polygon(sections[i + 1][1]);
+        }
+}
+
+// Four wheels for a vehicle running along X: axles at x = x0 and x0 + wheelbase, wheel centres
+// track apart (side to side), wheel centres at height z (default: wheels touch z = 0).
+module wheel_set(wheelbase = 100, track = 50, d = 30, w = 12, x0 = 0, z = -1, fn = 48) {
+    zc = z < 0 ? d / 2 : z;
+    for (x = [x0, x0 + wheelbase], y = [-track / 2, track / 2])
+        translate([x, y, zc]) rotate([90, 0, 0]) cylinder(d = d, h = w, center = true, $fn = fn);
+}
