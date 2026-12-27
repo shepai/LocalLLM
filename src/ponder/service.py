@@ -205,10 +205,13 @@ class Assistant:
         if resolved.missing and on_event:
             on_event("models", "not downloaded yet: " + ", ".join(resolved.missing)
                      + " — run `shep models pull`", {})
-        elif resolved.tier in ("lite", "mid", "mixed") and on_event:
-            label = {"mid": "mid", "lite": "lite"}.get(resolved.tier, "a mix of full, mid and lite")
+        elif resolved.tier in ("lite", "mid", "mixed", "older") and on_event:
+            label = {"mid": "mid", "lite": "lite", "older": "older"}.get(resolved.tier, "a mix of tiers'")
             on_event("models", f"using {label} models for {chat_mode.name}: "
                      + ", ".join(sorted(set(resolved.models.values()))), {})
+            if "older" in resolved.tiers.values():
+                on_event("models", "some of these are from an older SHEP version: `shep models pull --mid` "
+                         "(or --lite / full) gets the newer ones", {})
         if share_note and on_event:
             on_event("models", share_note, {})
         if not self._slots.acquire(blocking=False):

@@ -24,23 +24,23 @@ def test_builtin_modes():
     ms = load_modes()
     assert set(ms.ids()) == {"chat", "cad", "code", "research"} and ms.default == "chat"
     cad = ms.get("cad")
-    assert cad.uses("openscad") and cad.write_files and cad.full["vision_model"] == "qwen3-vl:8b"
+    assert cad.uses("openscad") and cad.write_files and cad.full["vision_model"] == "qwen4:35b-a3b"
     assert ms.get("nonsense").id == "chat"
-    assert "qwen3-vl:4b" in ms.models_to_pull("lite", "cad") and "qwen3-vl:8b" not in ms.models_to_pull("lite", "cad")
+    assert ms.models_to_pull("lite", "cad") == ["qwen3.5:4b", "qwen3.5:2b"]
 
 
 def test_resolve_prefers_full_then_lite():
     cad = load_modes().get("cad")
-    full = resolve(cad, ["qwen3-coder:30b", "qwen3:8b", "qwen3-vl:8b"])
-    assert full.tier == "full" and full.models["model"] == "qwen3-coder:30b"
-    lite = resolve(cad, ["qwen2.5-coder:7b", "qwen3:4b", "qwen3-vl:4b"])
-    assert lite.tier == "lite" and lite.models["vision_model"] == "qwen3-vl:4b" and not lite.missing
-    mixed = resolve(cad, ["qwen3-coder:30b", "qwen3:4b", "qwen3-vl:4b"])
-    assert mixed.tier == "mixed" and mixed.models["model"] == "qwen3-coder:30b" and mixed.models["fast_model"] == "qwen3:4b"
+    full = resolve(cad, ["qwen4:35b-a3b", "qwen3.5:9b"])
+    assert full.tier == "full" and full.models["model"] == "qwen4:35b-a3b" and full.models["vision_model"] == "qwen4:35b-a3b"
+    lite = resolve(cad, ["qwen3.5:4b", "qwen3.5:2b"])
+    assert lite.tier == "lite" and lite.models["vision_model"] == "qwen3.5:4b" and not lite.missing
+    mixed = resolve(cad, ["qwen4:35b-a3b", "qwen3.5:4b"])
+    assert mixed.tier == "mixed" and mixed.models["model"] == "qwen4:35b-a3b" and mixed.models["fast_model"] == "qwen3.5:4b"
     none = resolve(cad, [])
-    assert none.tier == "missing" and none.models["model"] == "qwen3-coder:30b" and "qwen3-vl:8b" in none.missing
+    assert none.tier == "missing" and none.models["model"] == "qwen4:35b-a3b" and none.missing == ["qwen4:35b-a3b", "qwen3.5:9b"]
     unknown = resolve(cad, None)
-    assert unknown.tier == "full" and unknown.models["model"] == "qwen3-coder:30b"
+    assert unknown.tier == "full" and unknown.models["model"] == "qwen4:35b-a3b"
 
 
 class ListingLLM(FakeLLM):
@@ -305,7 +305,7 @@ def test_design_loop(fake_openscad):
     assert stl.is_binary and read_stl(stl.data).size() == (41.0, 41.0, 41.0)   # files match the final code
     assert llm.check_images == [3, 3]                  # three renders, each check (incl. the final re-check)...
     assert all("MG996R" not in p and "bracket" not in p for p in llm.describe_prompts)  # ...but not the request
-    assert "qwen3-vl:8b" in {m for m, _, _ in llm.calls}
+    assert "qwen4:35b-a3b" in {m for m, _, _ in llm.calls}   # the full main model checks the renders too
     assert res.sources and res.sources[0].title          # spec note was cited
     assert any(s == "design" and "compile error" in m for s, m in events)
     assert "[1]" in res.answer and "```" not in res.answer
@@ -441,9 +441,10 @@ def test_models_cli(monkeypatch, capsys):
     monkeypatch.setattr(OllamaClient, "pull", lambda self, name, cb=None: pulled.append(name))
     assert cli.main(["models"]) == 0
     out = capsys.readouterr().out
-    assert "Chat (chat) — using full models" in out and "✗ qwen3-coder:30b" in out and "shep models pull" in out
+    assert "Chat (chat) — using models from an older SHEP version" in out and "shep models pull" in out
+    assert "✗ qwen4:35b-a3b" in out
     assert cli.main(["models", "pull", "--lite", "--mode", "cad"]) == 0
-    assert pulled == ["qwen2.5-coder:7b", "qwen3-vl:4b"]          # qwen3:4b was already there
+    assert pulled == ["qwen3.5:4b", "qwen3.5:2b"]
     assert cli.main(["models", "pull", "--mode", "nope"]) == 2
 
 
@@ -453,7 +454,7 @@ def test_modes_init(tmp_path, monkeypatch):
     assert cli.main(["modes", "init"]) == 0
     user = tmp_path / "shep_home" / "modes.toml"
     assert user.exists()
-    user.write_text(user.read_text().replace('model = "qwen3:14b"', 'model = "llama3.1:8b"'))
+    user.write_text(user.read_text().replace('model = "qwen4:35b-a3b"', 'model = "llama3.1:8b"'))
     assert load_modes().get("chat").full["model"] == "llama3.1:8b"
     assert cli.main(["modes", "init"]) == 1      # won't overwrite
 

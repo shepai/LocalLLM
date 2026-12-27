@@ -138,9 +138,12 @@ def test_shares_one_model_when_two_wont_fit(monkeypatch):
         "hi", mode="chat", on_event=lambda s, m, d: events.append((s, m)))
     assert {m for m, _, _ in full.calls} == {"qwen3:14b"}            # router used the big model too
     assert any("does every step" in m for s, m in events if s == "models")
-    lite = SizedLLM({"qwen3:4b": int(2.5 * GiB), "qwen3:1.7b": int(1.4 * GiB)}, mode="direct")
+    lite = SizedLLM({"qwen3.5:4b": int(4.0 * GiB), "qwen3.5:2b": int(3.1 * GiB)}, mode="direct")
     Assistant(Config(), llm=lite, search=FakeSearch(), fetcher=FakeFetcher()).ask("hi", mode="chat")
-    assert {m for m, _, _ in lite.calls} == {"qwen3:4b", "qwen3:1.7b"}  # both fit: keep the fast one
+    assert {m for m, _, _ in lite.calls} == {"qwen3.5:4b", "qwen3.5:2b"}  # both fit: keep the fast one
+    old = SizedLLM({"qwen3:4b": int(2.5 * GiB), "qwen3:1.7b": int(1.4 * GiB)}, mode="direct")
+    Assistant(Config(), llm=old, search=FakeSearch(), fetcher=FakeFetcher()).ask("hi", mode="chat")
+    assert {m for m, _, _ in old.calls} == {"qwen3:4b", "qwen3:1.7b"}    # older models still work
 
 
 def test_warns_once_when_a_model_spills_to_cpu(monkeypatch):

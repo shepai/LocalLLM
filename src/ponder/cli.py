@@ -157,13 +157,17 @@ def _models_table(cfg: Config, mode_id: Optional[str] = None) -> int:
             continue
         res = resolve(mode, have)
         state = {"full": "using full models", "mid": "using mid models", "lite": "using lite models",
-                 "mixed": "using a mix of tiers", "missing": "models missing"}.get(res.tier, res.tier)
+                 "mixed": "using a mix of tiers", "older": "using models from an older SHEP version",
+                 "missing": "models missing"}.get(res.tier, res.tier)
         print(f"\n{mode.name} ({mode.id}) — {state}")
-        print(f"  {'role':<13}{'full':<26}{'mid':<26}{'lite':<26}")
+        print(f"  {'role':<13}{'full':<24}{'mid':<22}{'lite':<20}using")
         for role in ROLES:
             if mode.full.get(role) or mode.mid.get(role) or mode.lite.get(role):
-                print(f"  {role:<13}{mark(mode.full.get(role)):<26}{mark(mode.mid.get(role)):<26}"
-                      f"{mark(mode.lite.get(role)):<26}")
+                used = res.models.get(role, "—")
+                tag = res.tiers.get(role, "")
+                used = f"{used} ({tag})" if tag in ("older", "missing") else used
+                print(f"  {role:<13}{mark(mode.full.get(role)):<24}{mark(mode.mid.get(role)):<22}"
+                      f"{mark(mode.lite.get(role)):<20}{used}")
         if res.missing:
             missing_any = True
             print("  needs: " + "  ".join(f"ollama pull {m}" for m in res.missing))
@@ -179,6 +183,9 @@ def _models_table(cfg: Config, mode_id: Optional[str] = None) -> int:
                 if one is not None and one <= vram * 0.95:
                     print(f"  ~{need:.1f} GB together, more than your {vram:.0f} GB: SHEP will use "
                           f"{res.models['model']} for every step so nothing swaps (~{one:.1f} GB)")
+                elif res.tiers.get("model") in ("mid", "lite"):
+                    print(f"  ~{need:.1f} GB with {ctx // 1024}K context: a little over your {vram:.0f} GB, so a "
+                          f"part may run on the CPU. A smaller context helps: shep serve --ctx 8192")
                 else:
                     print(f"  ~{need:.1f} GB: bigger than your {vram:.0f} GB GPU, so part runs on the CPU "
                           f"(slow). Smaller models fit better: shep models pull --mid  (or --lite)")

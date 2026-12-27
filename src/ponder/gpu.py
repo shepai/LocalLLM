@@ -20,6 +20,8 @@ KNOWN_SIZES_GB: Dict[str, float] = {
     "qwen3:1.7b": 1.4, "qwen3:4b": 2.5, "qwen3:8b": 5.2, "qwen3:14b": 9.3, "qwen3:30b": 19.0,
     "qwen3-coder:30b": 19.0, "qwen2.5-coder:7b": 4.7, "qwen3-vl:4b": 3.3, "qwen3-vl:8b": 6.1,
     "nomic-embed-text": 0.3,
+    "qwen4:35b-a3b": 37.0, "qwen3.8:27b": 19.0, "qwen3.5:9b": 7.6, "qwen3.5:4b": 4.0, "qwen3.5:2b": 3.1,
+    "gemma4:12b": 8.0, "mimo-v2.6:9b": 6.6, "qwen2.5-coder:14b": 9.0,
 }
 
 

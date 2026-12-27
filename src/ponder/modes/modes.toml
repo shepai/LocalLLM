@@ -2,12 +2,18 @@
 # ------------------------------------------------------------------------------
 # Each chat has a mode. A mode picks the models, the default effort, extra instructions and tools.
 #
-# Every mode lists up to three model sets:
-#   full  -- the best models (used by default; the 30B ones want 24 GB of GPU memory)
-#   mid   -- sized for a ~12 GB GPU such as an RTX 3060 12 GB
-#   lite  -- the smallest, for less powerful PCs
-# For each role SHEP uses the full model if it's downloaded, otherwise the mid one, otherwise the
-# lite one, otherwise it asks you to pull the full one.
+# Every mode lists three model sets (Ollama tags, checked December 2026):
+#   full  -- a GPU workstation: qwen4 is 37 GB (a 35B mixture-of-experts with ~3B active), so it
+#            wants ~40 GB+ of GPU memory to fit whole. With 24 GB it still runs, partly on the CPU;
+#            or swap in qwen3.8:27b (19 GB) to keep it all on the GPU.
+#   mid   -- a good gaming PC with a 12 GB GPU (RTX 3060 12 GB, 4070): gemma4:12b (8 GB) can see
+#            pictures itself, so it doubles as the vision model and nothing swaps on the GPU
+#   lite  -- a decent home computer (an 8 GB GPU, or no GPU and 16 GB of RAM): qwen3.5 4B/2B
+#   older -- models from earlier SHEP versions. Used only if they're downloaded, so an update
+#            never leaves you without models; SHEP never asks you to pull these.
+# For each role SHEP uses the full model if it's downloaded, otherwise mid, otherwise older,
+# otherwise lite, otherwise it asks you to pull the full one. The newer models all take images,
+# so where the main model is also the vision model, they share one copy in GPU memory.
 #
 #   shep models              what's downloaded and what each mode will use
 #   shep models pull         download the full set      (add --mode cad for just one mode)
@@ -35,20 +41,24 @@ num_ctx = 8192
 prompt = ""
 
 [modes.chat.full]
-model = "qwen3:14b"        # 9.3 GB
-fast_model = "qwen3:8b"    # 5.2 GB
-vision_model = "qwen3-vl:8b"   # looks at pictures you attach
+model = "qwen4:35b-a3b"        # 37 GB
+fast_model = "qwen3.5:9b"      # 7.6 GB
+vision_model = "qwen4:35b-a3b" # the main model sees pictures too
 
 [modes.chat.mid]
-model = "qwen3:14b"
-fast_model = "qwen3:4b"
-vision_model = "qwen3-vl:8b"
+model = "gemma4:12b"           # 8 GB, text + images
+fast_model = "qwen3.5:4b"      # 4 GB
+vision_model = "gemma4:12b"
 
 [modes.chat.lite]
-model = "qwen3:4b"         # 2.5 GB
-fast_model = "qwen3:1.7b"  # 1.4 GB
-vision_model = "qwen3-vl:4b"
+model = "qwen3.5:4b"           # 4 GB, text + images
+fast_model = "qwen3.5:2b"      # 3 GB
+vision_model = "qwen3.5:4b"
 
+[modes.chat.older]
+model = ["qwen3:14b", "qwen3:4b"]
+fast_model = ["qwen3:8b", "qwen3:4b", "qwen3:1.7b"]
+vision_model = ["qwen3-vl:8b", "qwen3-vl:4b"]
 
 [modes.cad]
 name = "3D design"
@@ -68,20 +78,24 @@ change. Use real dimensions for real parts (servos, bearings, screws, boards) fr
 notes, and say where a dimension is assumed."""
 
 [modes.cad.full]
-model = "qwen3-coder:30b"      # 19 GB, writes the OpenSCAD
-fast_model = "qwen3:8b"
-vision_model = "qwen3-vl:8b"   # 6.1 GB, checks the renders
+model = "qwen4:35b-a3b"        # writes the OpenSCAD / Python
+fast_model = "qwen3.5:9b"
+vision_model = "qwen4:35b-a3b" # checks the renders
 
 [modes.cad.mid]
-model = "qwen2.5-coder:14b"    # 9 GB: fits a 12 GB GPU, much better than the 7B
-fast_model = "qwen3:4b"
-vision_model = "qwen3-vl:8b"
+model = "gemma4:12b"           # writes and checks: one model, no swapping on a 12 GB GPU
+fast_model = "qwen3.5:4b"
+vision_model = "gemma4:12b"
 
 [modes.cad.lite]
-model = "qwen2.5-coder:7b"     # 4.7 GB
-fast_model = "qwen3:4b"
-vision_model = "qwen3-vl:4b"   # 3.3 GB
+model = "qwen3.5:4b"
+fast_model = "qwen3.5:2b"
+vision_model = "qwen3.5:4b"
 
+[modes.cad.older]
+model = ["qwen3-coder:30b", "qwen2.5-coder:14b", "qwen2.5-coder:7b"]
+fast_model = ["qwen3:8b", "qwen3:4b"]
+vision_model = ["qwen3-vl:8b", "qwen3-vl:4b"]
 
 [modes.code]
 name = "Coding"
@@ -93,20 +107,24 @@ the style of any attached code, explain briefly what changed and why, and point 
 you're unsure of rather than guessing an API."""
 
 [modes.code.full]
-model = "qwen3-coder:30b"
-fast_model = "qwen3:8b"
-vision_model = "qwen3-vl:8b"
+model = "qwen4:35b-a3b"
+fast_model = "qwen3.5:9b"
+vision_model = "qwen4:35b-a3b"
 
 [modes.code.mid]
-model = "qwen2.5-coder:14b"
-fast_model = "qwen3:4b"
-vision_model = "qwen3-vl:8b"
+model = "mimo-v2.6:9b"         # 6.6 GB, made for code and agent loops; also sees pictures (plots)
+fast_model = "qwen3.5:4b"
+vision_model = "mimo-v2.6:9b"
 
 [modes.code.lite]
-model = "qwen2.5-coder:7b"
-fast_model = "qwen3:4b"
-vision_model = "qwen3-vl:4b"
+model = "qwen3.5:4b"           # with an 8 GB GPU, qwen3.5:9b is a big step up
+fast_model = "qwen3.5:2b"
+vision_model = "qwen3.5:4b"
 
+[modes.code.older]
+model = ["qwen3-coder:30b", "qwen2.5-coder:14b", "qwen2.5-coder:7b"]
+fast_model = ["qwen3:8b", "qwen3:4b"]
+vision_model = ["qwen3-vl:8b", "qwen3-vl:4b"]
 
 [modes.research]
 name = "Research"
@@ -119,16 +137,21 @@ never from memory, and never invent a reference. Say when the evidence is thin o
 methods and findings across papers, and note limitations."""
 
 [modes.research.full]
-model = "qwen3:30b"        # 19 GB MoE, 256K context
-fast_model = "qwen3:8b"
-vision_model = "qwen3-vl:8b"
+model = "qwen4:35b-a3b"        # 1M-token context
+fast_model = "qwen3.5:9b"
+vision_model = "qwen4:35b-a3b"
 
 [modes.research.mid]
-model = "qwen3:14b"
-fast_model = "qwen3:4b"
-vision_model = "qwen3-vl:8b"
+model = "gemma4:12b"           # 256K context
+fast_model = "qwen3.5:4b"
+vision_model = "gemma4:12b"
 
 [modes.research.lite]
-model = "qwen3:8b"
-fast_model = "qwen3:4b"
-vision_model = "qwen3-vl:4b"
+model = "qwen3.5:4b"
+fast_model = "qwen3.5:2b"
+vision_model = "qwen3.5:4b"
+
+[modes.research.older]
+model = ["qwen3:30b", "qwen3:14b", "qwen3:8b"]
+fast_model = ["qwen3:8b", "qwen3:4b"]
+vision_model = ["qwen3-vl:8b", "qwen3-vl:4b"]

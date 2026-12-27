@@ -224,8 +224,8 @@ def test_builtin_modes_have_mid_and_python():
     from ponder.modes import BUILTIN
     modes = load_modes(BUILTIN)
     cad = modes.modes["cad"]
-    assert cad.mid["model"] == "qwen2.5-coder:14b" and cad.uses("python") and cad.design_tool == "auto"
-    assert "qwen2.5-coder:14b" in modes.models_to_pull("mid")
+    assert cad.mid["model"] == "gemma4:12b" and cad.uses("python") and cad.design_tool == "auto"
+    assert "gemma4:12b" in modes.models_to_pull("mid") and "qwen2.5-coder:14b" not in modes.models_to_pull("mid")
 
 
 def test_shape_hint_from_volume():
@@ -242,16 +242,17 @@ def test_best_model_per_role_not_whole_tiers():
     from ponder.modes import BUILTIN, load_modes
     modes = load_modes(BUILTIN)
     cad, chat = modes.modes["cad"], modes.modes["chat"]
-    # the 14B coder is downloaded but its 8B vision partner isn't: still use the 14B coder
-    r = resolve(cad, ["qwen2.5-coder:14b", "qwen3:4b", "qwen3-vl:4b", "qwen2.5-coder:7b", "qwen3:8b"])
-    assert r.models == {"model": "qwen2.5-coder:14b", "fast_model": "qwen3:4b", "vision_model": "qwen3-vl:4b"}
+    # the mid main model is downloaded but not its fast partner: a smaller fast model is fine
+    r = resolve(cad, ["gemma4:12b", "qwen3.5:2b"])
+    assert r.models == {"model": "gemma4:12b", "fast_model": "qwen3.5:2b", "vision_model": "gemma4:12b"}
     assert r.tiers["model"] == "mid" and r.missing == []
     # a full-tier fast model is downloaded but the main model is lite: use the lite fast model
-    r = resolve(chat, ["qwen3:8b", "qwen3:4b", "qwen3:1.7b"])
-    assert r.models == {"model": "qwen3:4b", "fast_model": "qwen3:1.7b"} and r.tier == "lite"
+    r = resolve(chat, ["qwen3.5:9b", "qwen3.5:4b", "qwen3.5:2b"])
+    assert r.models == {"model": "qwen3.5:4b", "fast_model": "qwen3.5:2b", "vision_model": "qwen3.5:4b"}
+    assert r.tier == "lite"
     # nothing downloaded: ask for the full models
     r = resolve(chat, [])
-    assert r.tier == "missing" and r.missing == ["qwen3:14b", "qwen3:8b"]
+    assert r.tier == "missing" and r.missing == ["qwen4:35b-a3b", "qwen3.5:9b"]
 
 
 def test_outline_and_loft_building_blocks():
@@ -285,3 +286,22 @@ def test_loft_mesh_is_closed_and_measures_right():
     edges = Counter(tuple(sorted(e)) for t in f for e in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])))
     assert set(edges.values()) == {2}                                  # watertight
     assert mesh_stats(v[f])[1] > 0
+
+
+
+def test_older_models_keep_working_after_an_update():
+    from ponder.modes import BUILTIN, load_modes
+    modes = load_modes(BUILTIN)
+    cad, chat = modes.modes["cad"], modes.modes["chat"]
+    old_pc = ["qwen2.5-coder:14b", "qwen3:14b", "qwen3:4b", "qwen3-vl:8b"]
+    r = resolve(cad, old_pc)
+    assert r.models == {"model": "qwen2.5-coder:14b", "fast_model": "qwen3:4b", "vision_model": "qwen3-vl:8b"}
+    assert r.tier == "older" and not r.missing
+    # pulling one new model takes over its role; the older ones fill the rest
+    r = resolve(cad, old_pc + ["gemma4:12b"])
+    assert r.models["model"] == "gemma4:12b" and r.models["vision_model"] == "gemma4:12b"
+    assert r.models["fast_model"] == "qwen3:4b" and r.tier == "mixed"
+    # a new lite model doesn't beat an older, bigger one
+    r = resolve(chat, old_pc + ["qwen3.5:4b"])
+    assert r.models["model"] == "qwen3:14b"
+    assert "qwen3:14b" not in modes.models_to_pull("all")

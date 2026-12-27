@@ -162,9 +162,9 @@ def test_chat_looks_at_attached_pictures():
     events = []
     res = a.ask("What's in this photo?", mode="chat", files=load_bytes([("IMG_2041.jpg", png())]),
                 on_event=lambda s, m, d: events.append((s, m)))
-    assert ("describe", "qwen3-vl:8b", 1) in llm.seen and ("direct", "qwen3-vl:8b", 1) in llm.seen
+    assert ("describe", "qwen4:35b-a3b", 1) in llm.seen and ("direct", "qwen4:35b-a3b", 1) in llm.seen
     assert "red bicycle" in res.answer
-    assert any("answering with qwen3-vl:8b" in m for _, m in events)
+    assert any("answering with qwen4:35b-a3b" in m for _, m in events)
 
 
 def test_writer_that_reviews_the_drafts_is_asked_again():

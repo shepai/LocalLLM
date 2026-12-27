@@ -55,12 +55,25 @@ Every chat has a mode, picked from the dropdown at the top (web page and desktop
 `--mode` on the command line, or `!cad` / `!code` / `!research` / `!chat` on Discord, where the
 channel stays in that mode until you change it.
 
-| mode | for | full models | mid models (~12 GB GPU) | lite models |
+| mode | for | full: GPU workstation | mid: 12 GB gaming PC | lite: decent home PC |
 |---|---|---|---|---|
-| **Chat** | everyday questions; researches when needed | qwen3:14b + qwen3:8b | qwen3:14b + qwen3:4b | qwen3:4b + qwen3:1.7b |
-| **3D design** | designing parts in OpenSCAD or Python, editing STLs | qwen3-coder:30b, qwen3:8b, vision qwen3-vl:8b | qwen2.5-coder:14b, qwen3:4b, vision qwen3-vl:8b | qwen2.5-coder:7b, qwen3:4b, vision qwen3-vl:4b |
-| **Coding** | writing, explaining and fixing code | qwen3-coder:30b + qwen3:8b | qwen2.5-coder:14b + qwen3:4b | qwen2.5-coder:7b + qwen3:4b |
-| **Research** | literature reviews and paper writing | qwen3:30b + qwen3:8b | qwen3:14b + qwen3:4b | qwen3:8b + qwen3:4b |
+| **Chat** | everyday questions; researches when needed | qwen4:35b-a3b + qwen3.5:9b | gemma4:12b + qwen3.5:4b | qwen3.5:4b + qwen3.5:2b |
+| **3D design** | designing parts in OpenSCAD or Python, editing STLs | qwen4:35b-a3b + qwen3.5:9b | gemma4:12b + qwen3.5:4b | qwen3.5:4b + qwen3.5:2b |
+| **Coding** | writing, running and fixing code | qwen4:35b-a3b + qwen3.5:9b | mimo-v2.6:9b + qwen3.5:4b | qwen3.5:4b + qwen3.5:2b |
+| **Research** | literature reviews and paper writing | qwen4:35b-a3b + qwen3.5:9b | gemma4:12b + qwen3.5:4b | qwen3.5:4b + qwen3.5:2b |
+
+All of these models take pictures as well as text, so the main model is also the vision model (it
+checks 3D renders and plots itself): nothing swaps on the GPU for a picture.
+
+- **full** is for a GPU workstation. qwen4 is 37 GB (a 35B mixture-of-experts with about 3B
+  active), so it fits whole in ~40 GB+ of GPU memory; with 24 GB it still runs, partly on the CPU,
+  or put `qwen3.8:27b` (19 GB) in its place in your modes.toml.
+- **mid** is for a good gaming PC with a 12 GB GPU (RTX 3060 12 GB, 4070): gemma4:12b is 8 GB.
+- **lite** is for a decent home computer: an 8 GB GPU, or no GPU and 16 GB of RAM.
+- **older:** models from earlier SHEP versions (qwen3, qwen2.5-coder, qwen3-vl) are still used if
+  they're downloaded, so updating SHEP never leaves you without models. `shep models` shows which
+  role uses which, and `shep models pull --mid` gets the newer ones. Delete old ones with
+  `ollama rm NAME` once you're happy.
 
 **Full, mid or lite.** SHEP uses the best model you've downloaded for each job: the main model and
 the vision model each fall back from full to mid to lite on their own, so pulling one bigger model
@@ -136,8 +149,8 @@ after 2 minutes. That contains a model's mistakes, but it isn't a full sandbox. 
 from the cad mode's `tools` to turn scripts off.
 
 **Which models?** Small models are the main limit on complex parts: they lose track of where
-things are in 3D. The `mid` tier is sized for 12 GB GPUs and uses `qwen2.5-coder:14b` for
-3D design and coding, a clear step up from the lite 7B:
+things are in 3D. On a 12 GB GPU the `mid` tier (gemma4:12b, which also checks the renders) is the
+one to use:
 
 ```bash
 shep models pull --mid

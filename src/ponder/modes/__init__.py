@@ -38,6 +38,8 @@ class Mode:
     lite: Dict[str, str] = field(default_factory=dict)
     design_tool: str = "auto"        # 3D design: "auto", "openscad" or "python"
     mid: Dict[str, str] = field(default_factory=dict)   # for ~12 GB GPUs
+    # models from earlier SHEP versions, best first: used if they're downloaded, never asked for
+    older: Dict[str, List[str]] = field(default_factory=dict)
 
     def uses(self, tool: str) -> bool:
         return tool in self.tools
@@ -56,7 +58,7 @@ class Mode:
 @dataclass
 class Resolved:
     models: Dict[str, str]          # role -> model to use
-    tiers: Dict[str, str]           # role -> "full" | "mid" | "lite" | "missing" | "unknown"
+    tiers: Dict[str, str]           # role -> "full" | "mid" | "older" | "lite" | "missing" | "unknown"
     missing: List[str]              # full models to pull (when neither full nor lite is there)
 
     @property
@@ -68,6 +70,8 @@ class Resolved:
             return "missing"
         if values <= {"mid"}:
             return "mid"
+        if values <= {"older"}:
+            return "older"
         return "lite" if values <= {"lite"} else "mixed"
 
 
@@ -87,14 +91,19 @@ def resolve(mode: Mode, installed: Optional[Iterable[str]]) -> Resolved:
     tiers: Dict[str, str] = {}
     missing: List[str] = []
     have = list(installed) if installed is not None else None
-    order = [("full", mode.full), ("mid", mode.mid), ("lite", mode.lite)]
+    seq = ["full", "mid", "older", "lite"]
+
+    def candidates(role: str, tier: str) -> List[str]:
+        if tier == "older":
+            return list(mode.older.get(role) or [])
+        name = {"full": mode.full, "mid": mode.mid, "lite": mode.lite}[tier].get(role)
+        return [name] if name else []
 
     # pictures are optional outside 3D design: without a vision model, chats just can't see them
     optional = {"vision_model"} if not (mode.uses("openscad") or mode.uses("python")) else set()
 
     def pick(role: str, indexes: List[int]) -> None:
-        names = [(order[k][0], order[k][1].get(role)) for k in indexes]
-        names = [(tier, name) for tier, name in names if name]
+        names = [(seq[k], n) for k in indexes for n in candidates(role, seq[k])]
         if not names:
             return
         if role in optional and have is not None and not any(_installed(n, have) for _, n in names):  # type: ignore[arg-type]
@@ -102,19 +111,22 @@ def resolve(mode: Mode, installed: Optional[Iterable[str]]) -> Resolved:
         if have is None:
             models[role], tiers[role] = names[0][1], "unknown"  # type: ignore[assignment]
             return
+        if role == "fast_model" and models.get("model"):
+            # a fast model the same as the main one is only a last resort
+            names = [x for x in names if x[1] != models["model"]] + [x for x in names if x[1] == models["model"]]
         for tier, name in names:
             if _installed(name, have):  # type: ignore[arg-type]
                 models[role], tiers[role] = name, tier  # type: ignore[assignment]
                 return
-        want = next(n for _, n in [(t_, s.get(role)) for t_, s in order] if n)
+        want = next((n for t_, n in names if t_ != "older"), names[0][1])
         models[role], tiers[role] = want, "missing"  # type: ignore[assignment]
         if want not in missing:
             missing.append(want)  # type: ignore[arg-type]
 
-    pick("model", [0, 1, 2])
-    pick("vision_model", [0, 1, 2])
-    main_tier = {"full": 0, "mid": 1, "lite": 2}.get(tiers.get("model", ""), 0)
-    pick("fast_model", list(range(main_tier, 3)) + list(range(main_tier - 1, -1, -1)))
+    pick("model", [0, 1, 2, 3])
+    pick("vision_model", [0, 1, 2, 3])
+    main_tier = {"full": 0, "mid": 1, "older": 2, "lite": 3}.get(tiers.get("model", ""), 0)
+    pick("fast_model", list(range(main_tier, 4)) + list(range(main_tier - 1, -1, -1)))
     return Resolved({r: models[r] for r in ROLES if r in models}, {r: tiers[r] for r in ROLES if r in tiers}, missing)
 
 
@@ -169,6 +181,8 @@ def load_modes(path: Optional[Union[str, Path]] = None) -> ModeSet:
         full = {k: str(v) for k, v in (m.get("full") or {}).items() if k in ROLES and v}
         lite = {k: str(v) for k, v in (m.get("lite") or {}).items() if k in ROLES and v}
         middle = {k: str(v) for k, v in (m.get("mid") or {}).items() if k in ROLES and v}
+        older = {k: [str(x) for x in (v if isinstance(v, list) else [v]) if x]
+                 for k, v in (m.get("older") or {}).items() if k in ROLES and v}
         if "model" not in full and "model" not in lite and "model" not in middle:
             raise ValueError(f"{p}: mode {mid!r} needs a model in [modes.{mid}.full]")
         num_ctx = m.get("num_ctx")
@@ -179,7 +193,7 @@ def load_modes(path: Optional[Union[str, Path]] = None) -> ModeSet:
             raise ValueError(f"{p}: mode {mid!r} design_tool must be one of {', '.join(DESIGN_TOOLS)}")
         modes[mid] = Mode(mid, m.get("name", mid.title()), m.get("description", ""), effort, tools,
                           (m.get("prompt") or "").strip(), bool(m.get("write_files", False)), num_ctx,
-                          full, lite, design_tool, middle)
+                          full, lite, design_tool, middle, older)
     default = data.get("default", next(iter(modes)))
     if default not in modes:
         default = next(iter(modes))
