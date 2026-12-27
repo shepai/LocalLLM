@@ -26,6 +26,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -77,6 +79,7 @@ class Workspace:
         self.run_timeout = run_timeout
         self.pip_timeout = pip_timeout
         self.log: List[RunResult] = []
+        self.cancel: Optional[threading.Event] = None     # set: the running command is killed
 
     # ----- files -------------------------------------------------------------------------
     def path(self, rel: str) -> Path:
@@ -400,15 +403,34 @@ class Workspace:
               venv: Optional[Path] = None) -> RunResult:
         start = time.monotonic()
         try:
-            p = subprocess.run(argv, cwd=self.root, env=self.env(venv), capture_output=True, timeout=timeout,
-                               stdin=subprocess.DEVNULL,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            out = (p.stdout or b"").decode("utf-8", "replace") + (p.stderr or b"").decode("utf-8", "replace")
-            r = RunResult(shown, p.returncode == 0, p.returncode, trim(out.strip()), time.monotonic() - start)
-        except subprocess.TimeoutExpired as e:
-            out = (e.stdout or b"").decode("utf-8", "replace") + (e.stderr or b"").decode("utf-8", "replace")
-            r = RunResult(shown, False, None, trim(out.strip()) + f"\n(stopped after {timeout:.0f}s)",
-                          time.monotonic() - start)
+            with tempfile.TemporaryFile() as out_f:
+                p = subprocess.Popen(argv, cwd=self.root, env=self.env(venv), stdout=out_f, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL,
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                stopped = timed_out = False
+                while True:
+                    try:
+                        p.wait(timeout=0.5)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if self.cancel is not None and self.cancel.is_set():
+                            stopped = True
+                        elif time.monotonic() - start > timeout:
+                            timed_out = True
+                        else:
+                            continue
+                        _kill(p)
+                        break
+                out_f.seek(0)
+                out = out_f.read(4_000_000).decode("utf-8", "replace")
+            if stopped:
+                from .cancel import Stopped
+                raise Stopped()
+            if timed_out:
+                r = RunResult(shown, False, None, trim(out.strip()) + f"\n(stopped after {timeout:.0f}s)",
+                              time.monotonic() - start)
+            else:
+                r = RunResult(shown, p.returncode == 0, p.returncode, trim(out.strip()), time.monotonic() - start)
         except OSError as e:
             r = RunResult(shown, False, None, f"couldn't start: {e}", time.monotonic() - start)
         if log:
@@ -483,6 +505,21 @@ class Workspace:
             exe = self.python()
             venv = self.venv if self.active else None
         return self._exec([exe, *rest], command, self.run_timeout, venv=venv)
+
+
+def _kill(p: "subprocess.Popen[bytes]") -> None:
+    """Stop a command and anything it started (pip's build steps, a script's worker processes)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, timeout=15,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        p.kill()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def python_versions() -> Dict[str, str]:

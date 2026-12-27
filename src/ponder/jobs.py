@@ -6,6 +6,7 @@ a refresh), it can ask for the events again from where it stopped:
 
     GET /api/jobs                       running and recent jobs
     GET /api/jobs/<id>/events?from=N    events N onwards, then live until the job ends
+    POST /api/jobs/<id>/stop            stop it early (it ends with a "stopped" event)
 """
 from __future__ import annotations
 
@@ -34,6 +35,16 @@ class Job:
 
     def __post_init__(self) -> None:
         self._cond = threading.Condition()
+        self.cancel = threading.Event()      # set by stop(); the pipeline raises Stopped at its next step
+
+    def stop(self) -> bool:
+        """Ask the job to stop. False if it had already finished."""
+        if self.done:
+            return False
+        if not self.cancel.is_set():
+            self.cancel.set()
+            self.add({"type": "progress", "stage": "stop", "message": "stopping…"})
+        return True
 
     @property
     def done(self) -> bool:
@@ -63,7 +74,8 @@ class Job:
     def summary(self) -> Dict[str, Any]:
         return {"id": self.id, "chat_id": self.chat_id, "question": self.question, "mode": self.mode,
                 "attachments": self.attachments, "started": self.started, "finished": self.finished,
-                "done": self.done, "last": self.last, "events": len(self.events), "error": self.error}
+                "done": self.done, "last": self.last, "events": len(self.events), "error": self.error,
+                "stopping": self.cancel.is_set() and not self.done}
 
 
 class JobBoard:

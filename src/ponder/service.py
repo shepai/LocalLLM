@@ -193,10 +193,15 @@ class Assistant:
         personality: Optional[Dict[str, Any]] = None,
         use_name: bool = True,
         workspace: Optional[Any] = None,
+        cancel: Optional[Any] = None,
     ) -> Result:
         """Run one question, waiting for a free slot first if needed.
+        `cancel` (a threading.Event): set it to stop the question; ask() then raises cancel.Stopped.
         `effort` ("low" ... "extra") overrides the default effort for this question only.
         `personality` is the settings screen's {"traits", "user_name", "extra"} (use_name=False ignores the name)."""
+        from .cancel import check, guarded
+        on_event = guarded(on_event, cancel) if cancel is not None else on_event
+        on_token = guarded(on_token, cancel) if (cancel is not None and on_token) else on_token
         persona = self.persona.customised(personality, use_name=use_name)
         chat_mode, resolved = self.resolve_mode(mode)
         config = self.config_for(chat_mode, resolved, effort)  # raises ValueError for an unknown effort
@@ -206,7 +211,7 @@ class Assistant:
             on_event("models", "not downloaded yet: " + ", ".join(resolved.missing)
                      + " — run `shep models pull`", {})
         elif resolved.tier in ("lite", "mid", "mixed", "older") and on_event:
-            label = {"mid": "mid", "lite": "lite", "older": "older"}.get(resolved.tier, "a mix of tiers'")
+            label = {"mid": "mid", "lite": "lite", "older": "older"}.get(resolved.tier, "a mix of tiers")
             on_event("models", f"using {label} models for {chat_mode.name}: "
                      + ", ".join(sorted(set(resolved.models.values()))), {})
             if "older" in resolved.tiers.values():
@@ -221,7 +226,8 @@ class Assistant:
             if on_queue:
                 on_queue(position)
             try:
-                self._slots.acquire()
+                while not self._slots.acquire(timeout=0.5):
+                    check(cancel)          # stopped while waiting its turn
             finally:
                 with self._lock:
                     self._waiting -= 1
@@ -230,7 +236,7 @@ class Assistant:
                 config, llm=self.llm, search=self.search, fetcher=self.fetcher,
                 persona=persona, on_event=on_event, mode=chat_mode,
                 papers=self.papers, openscad=self.openscad, pymesh=self.pymesh, images=self.images, on_token=on_token,
-                workspace=workspace,
+                workspace=workspace, cancel=cancel,
             )
             result = researcher.run(question, history, files, output)
             for note in self.check_spill(None):

@@ -207,6 +207,7 @@ class Researcher:
         pymesh: Any = None,
         images: Any = None,
         workspace: Any = None,
+        cancel: Any = None,
     ):
         self.config = config or Config()
         c = self.config
@@ -217,6 +218,7 @@ class Researcher:
         self._pymesh = pymesh             # Python mesh-script runner for 3D design mode (created lazily)
         self._images = images             # image search for 3D design references (created lazily)
         self.workspace = workspace        # folder (Path) where code runs; None = a new one per question
+        self.cancel = cancel              # threading.Event: set to stop (see cancel.py)
         self._refs: List[Any] = []        # reference pictures for this design
         self._breakdown: Dict[str, Any] = {}
         self.on_token = on_token          # on_token(text, reset): the final answer as it's written
@@ -1243,6 +1245,7 @@ class Researcher:
         from .runner import Workspace, workspaces_root
         root = self.workspace or workspaces_root() / ("run-" + _dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
         ws = Workspace(root)
+        ws.cancel = self.cancel
         self.trace.log("code", f"working in {ws.root}")
         answer, out, problems, runs = run_task(self, original, ws, start, history)
         answer = answer + last_output_md(runs) + commands_md(runs) + f"\n\nThe project folder on your PC: `{ws.root}`"

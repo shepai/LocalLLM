@@ -271,6 +271,18 @@ file is in the download zip.
   `setx SHEP_RUN_CODE 0` (then restart), or remove `"run"` from a mode's `tools` in `modes.toml`.
   Anyone with your access key can use it through the tunnel, so keep the key private.
 
+## Stopping early
+
+While an answer is running, the **Send** button turns into **■ Stop** (web page, Try SHEP and the
+Android app). Press it and SHEP stops at its next step: whatever it had written so far stays in
+the chat, marked "Stopped before finishing", and a command it was running (a script, a pip
+install) is killed. A question still waiting in the queue is dropped straight away. A model call
+that isn't streamed finishes the step it's on first, so a stop can take a few seconds. On Discord,
+`@SHEP !stop` stops the question running in that channel; in the terminal, Ctrl+C.
+
+From code: pass `cancel=threading.Event()` to `Assistant.ask` and set it; `ask` raises
+`ponder.cancel.Stopped`. Over HTTP: `POST /api/jobs/<id>/stop`.
+
 ## Speed
 
 Most of the time goes on the GPU, so SHEP tries hard to keep everything on it:

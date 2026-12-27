@@ -55,6 +55,7 @@ from pathlib import PurePosixPath
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from . import __version__
+from .cancel import Stopped
 from .jobs import Job, JobBoard
 from .push import Pusher
 from .config import EFFORTS
@@ -287,6 +288,12 @@ class _Handler(BaseHTTPRequestHandler):
             return self._ask()
         if path == "/api/uploads":
             return self._upload()
+        m = re.match(r"^/api/jobs/([\w-]+)/stop$", path)
+        if m:
+            job = self.server.jobs.get(m.group(1))
+            if job is None:
+                return self._send_json(404, {"error": "no such job (it may have finished long ago)"})
+            return self._send_json(200, {"stopping": job.stop(), "done": job.done})
         data = self._read_json()
         if data is None:
             return
@@ -390,13 +397,20 @@ class _Handler(BaseHTTPRequestHandler):
         """Answer in the background: the run carries on (and is saved) whoever is watching."""
         store = self.server.store
         emit = job.add
+        partial: List[str] = []
+
+        def token(text: str, reset: bool) -> None:
+            if reset:
+                partial.clear()
+            partial.append(text)
+            emit({"type": "token", "text": text, "reset": reset})
         try:
             result = self.server.assistant.ask(
                 question,
                 history,
                 on_event=lambda stage, msg, d: emit({"type": "progress", "stage": stage, "message": msg,
                                                      "t": d.get("t")}),
-                on_token=lambda text, reset: emit({"type": "token", "text": text, "reset": reset}),
+                on_token=token,
                 on_queue=lambda pos: emit({"type": "queued", "position": pos}),
                 effort=effort,
                 files=inputs,
@@ -404,6 +418,7 @@ class _Handler(BaseHTTPRequestHandler):
                 mode=mode,
                 personality=store.settings().get("personality"),
                 workspace=store.home / "workspaces" / chat["id"],      # code runs here, kept for the chat
+                cancel=job.cancel,
             )
             payload = result.to_dict()
             if result.files and mode == "code" and result.mode != "code":
@@ -432,6 +447,14 @@ class _Handler(BaseHTTPRequestHandler):
             ])
             emit({"type": "result", "chat_id": chat["id"], **payload})
             self._notify(job, f"{self.server.assistant.persona.name} has answered", _snippet(question, result.answer))
+        except Stopped:
+            so_far = "".join(partial).strip()
+            answer = (so_far + "\n\n" if so_far else "") + "*Stopped before finishing.*"
+            store.append(chat["id"], [
+                {"role": "user", "content": question, "attachments": [f.path for f in inputs]},
+                {"role": "assistant", "content": answer, "stopped": True, "chat_mode": mode},
+            ])
+            emit({"type": "stopped", "chat_id": chat["id"], "answer": answer})
         except Exception as e:  # keep the server alive whatever happens
             if not isinstance(e, LLMError):
                 traceback.print_exc()

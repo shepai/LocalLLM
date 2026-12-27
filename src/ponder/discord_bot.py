@@ -11,6 +11,7 @@ Per message options, at the start of the question:
   !low / !medium / !high / !extra   effort for this question
   !files                            let SHEP send back files it writes
   !chat / !cad (or !3d) / !code / !research   the mode for this question
+  @SHEP !stop                       stop the question running in this channel (what it wrote so far is kept)
   @SHEP !extra compare every open-source tactile sensor released this year
   @SHEP !files !low turn the attached notes into a revision sheet      (with files attached)
 Files attached to your message are read as context.
@@ -24,7 +25,10 @@ import sys
 from collections import deque
 from typing import Deque, Dict, List, Optional, Tuple
 
+import threading
+
 from .agent import Message, Result
+from .cancel import Stopped
 from .config import EFFORTS
 from .files import OutputFile, load_bytes, zip_outputs
 from .service import Assistant
@@ -162,6 +166,7 @@ def run_bot(
     client = discord.Client(intents=intents, allowed_mentions=discord.AllowedMentions.none())
     histories: Dict[int, Deque[Message]] = {}
     channel_modes: Dict[int, str] = {}
+    running: Dict[int, threading.Event] = {}      # channel -> the question running there, for !stop
     name = assistant.persona.name
 
     @client.event
@@ -182,6 +187,14 @@ def run_bot(
             return
 
         question = strip_mentions(message.content, client.user.id)
+        if question.strip().lower() in ("!stop", "stop", "!cancel"):
+            ev = running.get(message.channel.id)
+            if ev is None:
+                await message.reply("Nothing's running in this channel.", mention_author=False)
+            else:
+                ev.set()
+                await message.reply("Stopping…", mention_author=False)
+            return
         effort, want_files, mode, question = parse_options(question, assistant.modes.ids())
         mode = mode or channel_modes.get(message.channel.id) or default_mode
         if mode:
@@ -239,16 +252,28 @@ def run_bot(
         updater = asyncio.create_task(update_status())
         key = message.channel.id
         history = list(histories.get(key, []))
+        stop = threading.Event()
+        running[key] = stop
         try:
             async with message.channel.typing():
                 personality = _personality()
                 result = await asyncio.to_thread(assistant.ask, question, history, on_event, on_queue,
                                                  effort, inputs, want_files, mode, on_token,
-                                                 personality, False)   # other people: no "call me" name
+                                                 personality, False,   # other people: no "call me" name
+                                                 None, stop)
+        except Stopped:
+            updater.cancel()
+            so_far = streamed["text"].strip()
+            note = (so_far[: DISCORD_LIMIT - 60] + "\n\n" if so_far else "") + "*Stopped before finishing.*"
+            await status.edit(content=note)
+            return
         except Exception as e:
             updater.cancel()
             await status.edit(content=f"Sorry, something went wrong: {e}"[:DISCORD_LIMIT])
             return
+        finally:
+            if running.get(key) is stop:
+                running.pop(key, None)
         updater.cancel()
 
         chunks = split_message(format_answer(result))
