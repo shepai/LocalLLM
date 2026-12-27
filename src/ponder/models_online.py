@@ -61,9 +61,38 @@ def _post_fetch(*args: Any, **kw: Any) -> bytes:
 
 
 def _post(url: str, payload: Dict[str, Any], timeout: float = 30.0) -> bytes:
-    """POST JSON (for GraphQL)."""
-    return _get(url, {"Content-Type": "application/json", "Accept": "application/json"}, MAX_PAGE, timeout,
-                body=json.dumps(payload).encode())
+    """POST JSON (for GraphQL). A GraphQL error comes back as its JSON body, not an exception."""
+    import urllib.error
+    try:
+        return _get(url, {"Content-Type": "application/json", "Accept": "application/json"}, MAX_PAGE, timeout,
+                    body=json.dumps(payload).encode())
+    except urllib.error.HTTPError as e:
+        body = e.read(200_000) if e.fp else b""
+        if body.lstrip()[:1] == b"{":
+            return body
+        raise
+
+
+FILLER = re.compile(r"\b(3d|3-d|three d|models?|stls?|files?|designs?|printables?|print(?:able|ed|ing)?|"
+                    r"online|download(?:able)?|free|for|of|a|an|the|existing|ready[- ]made)\b", re.I)
+
+
+def clean_query(query: str) -> str:
+    """"toyota hilux 3d model" -> "toyota hilux": model sites search their own titles, and the extra
+    words make them return nothing."""
+    out = " ".join(FILLER.sub(" ", query).split())
+    return out or " ".join(query.split())
+
+
+def shorter_queries(query: str) -> List[str]:
+    """The query, then shorter versions to try when it finds nothing."""
+    words = clean_query(query).split()
+    out = [" ".join(words)]
+    if len(words) > 2:
+        out.append(" ".join(words[:2]))
+    if len(words) > 1:
+        out.append(max(words, key=len))
+    return list(dict.fromkeys(q for q in out if q))
 
 
 def _get(url: str, headers: Optional[Dict[str, str]] = None, limit: int = MAX_FILE, timeout: float = 30.0,
@@ -274,12 +303,12 @@ class Printables:
     but it isn't an official, documented API, so Printables may change it."""
 
     API = "https://api.printables.com/graphql/"
+    # field names checked against the live API (Dec 2026); search items don't take a user {...}
     SEARCH = ("query SearchModels($query: String!, $limit: Int) { result: searchPrints2(query: $query, "
-              "printType: print, limit: $limit, ordering: best_match) { items { id name slug "
-              "user { publicUsername } } } }")
+              "printType: print, limit: $limit) { items { id name slug } } }")
     FILES = ("query ModelFiles($id: ID!) { model: print(id: $id) { id name slug user { publicUsername } "
              "stls { id name fileSize } } }")
-    LICENSE = "query ModelLicense($id: ID!) { model: print(id: $id) { license { name } } }"
+    LICENSE = "query ModelLicense($id: ID!) { model: print(id: $id) { license { name abbreviation } } }"
     LINK = ("mutation GetDownloadLink($id: ID!, $modelId: ID!, $fileType: DownloadFileTypeEnum!, "
             "$source: DownloadSourceEnum!) { getDownloadLink(id: $id, printId: $modelId, fileType: $fileType, "
             "source: $source) { ok output { link } } }")
@@ -287,9 +316,14 @@ class Printables:
     def __init__(self, poster: Callable[..., bytes] = _post_fetch, per_model: int = 3):
         self.post = poster
         self.per_model = per_model
+        self.problems: List[str] = []        # why models were skipped, for the reply
+        self.tried: List[str] = []
 
     def _gql(self, query: str, variables: Dict[str, Any]) -> Dict[str, Any]:
         out = json.loads(self.post(self.API, {"query": query, "variables": variables}))
+        if isinstance(out, dict) and out.get("errors") and isinstance(out.get("data"), dict) \
+                and not any(out["data"].values()):
+            out["data"] = None
         if not isinstance(out, dict) or not isinstance(out.get("data"), dict):
             msgs = "; ".join(str(e.get("message", e)) for e in (out.get("errors") or [])[:2]) \
                 if isinstance(out, dict) else ""
@@ -302,7 +336,12 @@ class Printables:
         return m.group(1) if m else None
 
     def search(self, query: str, n: int = 3) -> List[ModelHit]:
-        items = (self._gql(self.SEARCH, {"query": query, "limit": max(n * 3, 8)}).get("result") or {}).get("items") or []
+        items: List[Dict[str, Any]] = []
+        for q in shorter_queries(query):
+            self.tried.append(q)
+            items = (self._gql(self.SEARCH, {"query": q, "limit": max(n * 3, 8)}).get("result") or {}).get("items") or []
+            if items:
+                break
         hits: List[ModelHit] = []
         for item in items:
             hit = self.model(str(item.get("id", "")))
@@ -317,7 +356,8 @@ class Printables:
             return None
         try:
             m = self._gql(self.FILES, {"id": mid}).get("model") or {}
-        except Exception:
+        except Exception as e:
+            self.problems.append(f"Printables model {mid}: {e}")
             return None
         stls = [f for f in m.get("stls") or [] if str(f.get("name", "")).lower().endswith((".stl", ".3mf"))
                 and int(f.get("fileSize") or 0) <= MAX_FILE]
@@ -325,20 +365,28 @@ class Printables:
             return None
         stls.sort(key=lambda f: (not str(f.get("name", "")).lower().endswith(".stl"), -int(f.get("fileSize") or 0)))
         files: List[Tuple[str, str]] = []
+        why = ""
         for f in stls[: self.per_model]:
             try:
                 got = self._gql(self.LINK, {"id": str(f["id"]), "modelId": mid, "fileType": "stl",
                                             "source": "model_detail"}).get("getDownloadLink") or {}
-            except Exception:
+            except Exception as e:
+                why = str(e)
                 continue
             link = (got.get("output") or {}).get("link") if got.get("ok") else None
             if link:
                 files.append((str(f["name"]), str(link)))
+            else:
+                why = "no download link: " + json.dumps(got.get("errors") or got)[:200]
         if not files:
+            self.problems.append(f"Printables \"{m.get('name') or mid}\": {why or 'no download link'}")
             return None
         lic = ""
         try:                                  # best effort: the field names here aren't documented
-            lic = ((self._gql(self.LICENSE, {"id": mid}).get("model") or {}).get("license") or {}).get("name") or ""
+            got_lic = (self._gql(self.LICENSE, {"id": mid}).get("model") or {}).get("license") or {}
+            lic = got_lic.get("name") or ""
+            if got_lic.get("abbreviation") and got_lic["abbreviation"] not in lic:
+                lic += f" ({got_lic['abbreviation']})"
         except Exception:
             pass
         slug = m.get("slug") or ""
@@ -410,5 +458,5 @@ def thingiverse_token() -> str:
     return os.environ.get("SHEP_THINGIVERSE_TOKEN", "").strip()
 
 
-__all__ = ["ModelHit", "Downloaded", "Printables", "Thingiverse", "WebModels", "threemf_to_stl", "download", "unpack", "is_stl",
+__all__ = ["clean_query", "shorter_queries", "ModelHit", "Downloaded", "Printables", "Thingiverse", "WebModels", "threemf_to_stl", "download", "unpack", "is_stl",
            "links_on_page", "github_raw", "thingiverse_token"]

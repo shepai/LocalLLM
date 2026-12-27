@@ -194,6 +194,10 @@ won't hand files over: download those yourself and attach them.
 for you and writes a Python script that edits them, so you get the script, the new STL and renders.
 Editing raw triangles needs only numpy; booleans like holes need `pip install manifold3d`.
 
+**Colours.** "Make it green" (or "find a Hilux and make it green") needs no script: SHEP puts the
+colour in the STL (the viewer and renders show it) and adds a `.3mf` copy with the colour set, which
+slicers can read. An STL is only a shape, so the print's colour comes from the filament you load.
+
 You see the renders and a 3D view you can rotate (web page) or the renders and an "Open the STL"
 link (desktop app). To edit an existing design, attach your `.scad`. Other `.scad` files you attach
 are available to `use`/`include`.

@@ -312,3 +312,69 @@ def test_printables_comes_first_and_links_work(monkeypatch):
     res = a.ask("download https://www.printables.com/model/11-toyota-hilux", mode="cad", effort="low")
     assert calls[0] == ("query ModelFiles", {"id": "11"}) and not any(c[0] == "query SearchModels" for c in calls)
     assert any(f.path.endswith("body.stl") for f in res.files)
+
+
+def test_queries_drop_filler_and_get_shorter():
+    assert MO.clean_query("toyota hilux 3d model") == "toyota hilux"
+    assert MO.clean_query("Portal 2 core STL file for printing") == "Portal 2 core"
+    assert MO.shorter_queries("toyota hilux surf model") == ["toyota hilux surf", "toyota hilux", "toyota"]
+
+
+def test_printables_retries_shorter_and_reports_why():
+    seen = []
+
+    def post(url, payload, timeout=0):
+        q, v = payload["query"], payload["variables"]
+        if q.startswith("query SearchModels"):
+            seen.append(v["query"])
+            items = [{"id": "5"}] if v["query"] == "portal 2" else []
+            return json.dumps({"data": {"result": {"items": items}}}).encode()
+        if q.startswith("query ModelFiles"):
+            return json.dumps({"data": {"model": {"id": "5", "name": "Core", "stls": [
+                {"id": "9", "name": "core.stl", "fileSize": 10}]}}}).encode()
+        if q.startswith("mutation"):
+            return json.dumps({"errors": [{"message": "Variable fileType got invalid value"}],
+                               "data": {"getDownloadLink": None}}).encode()
+        return b'{"data": {"model": null}}'
+    p = MO.Printables(post)
+    assert p.search("portal 2 core", 2) == []
+    assert seen == ["portal 2 core", "portal 2"]
+    assert p.problems and "invalid value" in p.problems[0] and "Core" in p.problems[0]
+
+
+def test_colours():
+    from ponder.colour import colour_in, colour_of, colour_only, to_3mf, with_colour
+    assert colour_in("edit it so it is green") == ("green", (40, 150, 60))
+    assert colour_in("make it dark green")[0] == "dark green" and colour_in("#2e8b57 please")[1] == (46, 139, 87)
+    assert colour_only("make it green") and colour_only("colour it red")
+    assert not colour_only("make it green and 20% bigger") and not colour_only("make it bigger")
+    stl = with_colour(box_stl(), (40, 150, 60))
+    assert colour_of(stl) == (40, 150, 60) and is_stl(stl) and len(stl) == len(box_stl())
+    back = MO.threemf_to_stl(to_3mf(stl, (40, 150, 60), "box"))
+    from ponder.mesh import mesh_stats, stl_triangles
+    got, want = mesh_stats(stl_triangles(back)), mesh_stats(stl_triangles(box_stl()))
+    assert got[0] == pytest.approx(want[0]) and got[1] == pytest.approx(want[1]) and got[2] == want[2]
+    assert b'displaycolor="#28963CFF"' in zipfile.ZipFile(io.BytesIO(to_3mf(stl, (40, 150, 60)))).read("3D/3dmodel.model")
+
+
+def test_find_and_colour_in_one_go(monkeypatch):
+    from ponder.colour import colour_of
+    monkeypatch.setattr(MO, "_post", fake_printables([], box_stl()))
+    monkeypatch.setattr(MO, "_get", lambda url, *a, **k: box_stl())
+    a = Assistant(Config(), llm=FindLLM(), search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm())
+    res = a.ask("Find a design of a toyota hilux online for 3d model, then edit it so it is green and then show me",
+                mode="cad", effort="low")
+    stls = [f for f in res.files if f.path.endswith(".stl")]
+    assert stls and all(colour_of(f.data) == (40, 150, 60) for f in stls)
+    assert any(f.path.endswith("body.3mf") for f in res.files) and "coloured it green" in res.answer
+
+
+def test_make_it_green_recolours_without_a_script():
+    from ponder.colour import colour_of
+    from ponder.files import model_input
+    llm = FindLLM()
+    a = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher(), pymesh=pm())
+    res = a.ask("make it green", mode="cad", effort="medium", files=[model_input("F1", "body.stl", box_stl())])
+    assert llm.py_writes == 0
+    assert [f.path for f in res.files] == ["body_green.stl", "body_green.3mf", "body_iso.png", "body_front.png"]
+    assert colour_of(res.files[0].data) == (40, 150, 60) and "coloured it green" in res.answer

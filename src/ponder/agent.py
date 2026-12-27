@@ -848,6 +848,10 @@ class Researcher:
         problems: List[str] = []
         attached_scad = [f for f in self.files if f.path.lower().endswith(".scad")]
         attached_stl = [f for f in self.files if f.data and f.path.lower().endswith(".stl")]
+        from .colour import colour_only
+        paint = colour_only(original) if attached_stl and not attached_scad else None
+        if paint:
+            return self.recolour(original, attached_stl, paint, start)
         editing = bool(attached_scad)
         extra_files = {f.path: f.text for f in attached_scad}
         name = design_name(original, (attached_scad or attached_stl)[0].path if (attached_scad or attached_stl) else None)
@@ -1160,6 +1164,34 @@ class Researcher:
         return self._finish_design(original, None, code, render, start, problems, notes_text, review, name,
                                    question, lang="python")
 
+    def recolour(self, original: str, stls: List[InputFile], paint: Tuple[str, Tuple[int, int, int]],
+                 start: float) -> Result:
+        """"make it green": no script needed, just the colour on each model (STL header + 3MF copy)."""
+        from .colour import to_3mf, with_colour
+        from .mesh import render_views, stl_triangles
+        out: List[OutputFile] = []
+        problems: List[str] = []
+        for i, f in enumerate(stls[:6]):
+            base = f.path.rsplit("/", 1)[-1][:-4]
+            try:
+                coloured = with_colour(f.data or b"", paint[1])
+                out.append(OutputFile(f"{base}_{paint[0].replace(' ', '_').lstrip('#')}.stl", data=coloured))
+                out.append(OutputFile(f"{base}_{paint[0].replace(' ', '_').lstrip('#')}.3mf",
+                                      data=to_3mf(coloured, paint[1], base)))
+                if i == 0:
+                    for v, png in render_views(stl_triangles(coloured), 512, ("iso", "front"), colour=paint[1]).items():
+                        out.append(OutputFile(f"{base}_{v}.png", data=png))
+            except Exception as e:
+                problems.append(f"Couldn't colour {f.path} ({type(e).__name__}: {e}).")
+        self.trace.log("done", f"coloured {len(stls[:6])} model(s) {paint[0]}")
+        what = "them" if len(stls) > 1 else "it"
+        answer = (f"Done: I've coloured {what} {paint[0]}. The viewer and renders show the colour, and each model has "
+                  f"a `.3mf` copy that slicers read with the colour set. The STL itself is only a shape, so the "
+                  "printed colour comes from the filament you load. The shape hasn't changed.")
+        return Result(original, answer, "design", [], 0, [], [], {}, self.trace, self.config.effort,
+                      time.monotonic() - start, out, [f.path for f in self.files], problems,
+                      self.mode.id if self.mode else "")
+
     # ----- existing models from the web ------------------------------------------------------
     def _wants_existing(self, text: str) -> bool:
         low = text.lower()
@@ -1226,11 +1258,18 @@ class Researcher:
                 r"\b(go online|online|find|download|search for|search|look up|get me|existing|a|an|the|me|"
                 r"model|models|stl|file|files|and|show|it|for|of|please|can you)\b", " ", original.lower()).strip()
             query = " ".join(query.split())[:80] or original[:80]
+            from .models_online import clean_query
+            query = clean_query(query)
             self.trace.log("models", f"searching Printables for: {query}")
             try:
-                hits += printables.search(query, want)
+                found_here = printables.search(query, want)
+                hits += found_here
+                self.trace.log("models", f"Printables: {len(found_here)} model(s) with downloadable files"
+                               + (f" (searched: {', '.join(printables.tried)})" if len(printables.tried) > 1 else ""))
             except Exception as e:
                 problems.append(f"Printables search failed ({type(e).__name__}: {e}).")
+                self.trace.log("models", f"Printables search failed: {e}")
+            problems += printables.problems[:3]
             token = thingiverse_token()
             if token and len(hits) < want:
                 self.trace.log("models", f"searching Thingiverse for: {query}")
@@ -1250,6 +1289,8 @@ class Researcher:
                 self.trace.log("models", f"got {', '.join(n for n, _ in got.stls)}")
             else:
                 problems.append(f"Couldn't download an STL from {hit.page}.")
+        from .colour import colour_in, to_3mf, with_colour
+        paint = colour_in(original)
         out: List[OutputFile] = []
         lines: List[str] = []
         credits = ["# Where these models came from", ""]
@@ -1264,13 +1305,19 @@ class Researcher:
             sizes = []
             for name, stl_bytes in got.stls:
                 path = f"models/{i}_{slug}/{name}"
+                try:
+                    if paint:
+                        stl_bytes = with_colour(stl_bytes, paint[1])
+                        out.append(OutputFile(path[:-4] + ".3mf", data=to_3mf(stl_bytes, paint[1], name[:-4])))
+                except Exception as e:
+                    problems.append(f"Couldn't colour {name} ({type(e).__name__}).")
                 out.append(OutputFile(path, data=stl_bytes))
                 try:
                     tris = stl_triangles(stl_bytes)
                     size, _vol, n_tri, _ = mesh_stats(tris)
                     sizes.append(f"{name}: {size[0]:.0f} × {size[1]:.0f} × {size[2]:.0f} mm, {n_tri:,} triangles")
                     if first:
-                        views = render_views(tris, 512, ("iso", "front"))
+                        views = render_views(tris, 512, ("iso", "front"), colour=paint[1] if paint else None)
                         for v, png in views.items():
                             out.append(OutputFile(f"models/{i}_{slug}/preview_{v}.png", data=png))
                         first = False
@@ -1292,11 +1339,14 @@ class Researcher:
             return Result(original, answer, "design", [], 0, [], [], {}, self.trace, c.effort, elapsed, [],
                           [f.path for f in self.files], problems, self.mode.id if self.mode else "")
         example = "make model 2 20% bigger" if len(found) > 1 else "make it 20% bigger"
+        painted = (f"\n\nI've coloured {'them' if len(found) > 1 else 'it'} {paint[0]}: the viewer and renders show it, "
+                   "and each STL has a `.3mf` copy with the colour that slicers can read. An STL itself is only a "
+                   "shape, and the print's colour comes from the filament you load.") if paint else ""
         answer = (f"I found {len(found)} model{'s' if len(found) > 1 else ''}. The viewer shows the first; each one's "
                   "files and preview pictures are in the download box.\n\n" + "\n\n".join(lines) +
                   "\n\nCheck each licence before sharing or selling prints: the details are in `models/SOURCES.md`. "
                   f"To change one, just say what to do, e.g. \"{example}\" or \"cut a 5 mm hole "
-                  "through the middle\", and I'll write a script to edit it.")
+                  "through the middle\", and I'll write a script to edit it." + painted)
         if problems:
             answer += "\n\nNot everything worked:\n" + "\n".join(f"- {p}" for p in problems[:4])
         self.trace.log("done", f"found {len(found)} model(s) in {elapsed:.0f}s")

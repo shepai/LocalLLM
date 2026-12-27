@@ -167,7 +167,7 @@ def _png(rgb) -> bytes:
 
 
 def render_views(tris, size: int = 512, views: Sequence[str] = ("iso", "front", "right", "top"),
-                 chunk_pixels: int = 3_000_000) -> Dict[str, bytes]:
+                 chunk_pixels: int = 3_000_000, colour: Optional[Tuple[int, int, int]] = None) -> Dict[str, bytes]:
     """PNG renders of a mesh from several directions: rasterised with a depth buffer, shaded, with
     dark outlines where the depth jumps (silhouettes and steps). numpy only."""
     import numpy as np
@@ -254,7 +254,7 @@ def render_views(tris, size: int = 512, views: Sequence[str] = ("iso", "front", 
         for axis in (0, 1):
             jump |= np.abs(img_z - np.roll(img_z, 1, axis)) > span * 0.02
         jump &= img_f | np.roll(img_f, 1, 0) | np.roll(img_f, 1, 1)
-        base = np.array([0.36, 0.56, 0.80])
+        base = np.array(colour, dtype=float) / 255 if colour else np.array([0.36, 0.56, 0.80])
         rgb = np.full((size, size, 3), 246.0)
         rgb[img_f] = img_s[img_f, None] * base * 255
         rgb[jump] = (40, 44, 52)
