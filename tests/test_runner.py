@@ -468,3 +468,21 @@ def test_downloads_come_with_an_overview_and_code_can_be_searched(tmp_path, monk
     found = w.grep("motor", "OpenEduBot")
     assert found.count("robot.xml:1:") == 1
     assert "robot.xml" in w.tree("OpenEduBot/main")
+
+
+def test_the_loop_fits_its_context_with_room_to_reply(tmp_path):
+    ws = Workspace(tmp_path / "ws")
+    for k in range(12):
+        ws.write(f"big{k}.py", "x = 1  # " + "pad " * 1500 + "\n")      # lots of code already there
+    sizes, budgets = [], []
+
+    class Measuring(CoderLLM):
+        def chat(self, model, messages, *, temperature=0.7, schema=None, think=None, **kw):
+            if "Reply with ONE JSON object per turn" in messages[0]["content"]:
+                sizes.append(sum(len(m["content"]) for m in messages))
+                budgets.append(kw.get("max_tokens"))
+            return super().chat(model, messages, temperature=temperature, schema=schema, think=think, **kw)
+    Assistant(Config(num_ctx=8192), llm=Measuring(), search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "plot sin(x) and tell me the peak", mode="code", workspace=tmp_path / "ws")
+    assert sizes and max(sizes) <= (8192 - 2730 - 400) * 3.2 + 2000      # input chars, with the reply's room left
+    assert set(budgets) <= {2730, None}

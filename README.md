@@ -279,6 +279,17 @@ file is in the download zip.
   `setx SHEP_RUN_CODE 0` (then restart), or remove `"run"` from a mode's `tools` in `modes.toml`.
   Anyone with your access key can use it through the tunnel, so keep the key private.
 
+## Context size: picked for you, and stepped down after a crash
+
+Each mode asks for a context size (Chat 8K, the others 16K). Before loading a model SHEP works out
+the biggest of 16K, 12K, 8K, 6K that fits on your GPU with it, and uses that (the progress steps say
+so). If Ollama still crashes loading it (on Windows often `0xc0000409 CUDA error`), SHEP unloads
+everything, tries once more at the same size, then steps down (16K → 12K → 8K → 6K → 4K) until it
+loads. The size that worked is remembered for that model in `~/.shep/ctx_limits.json`, so the next
+question starts there; delete the file to let SHEP try bigger again (after a driver update, say).
+`--ctx` still sets the size you want; crashes step it down just the same. The coding loop fits its
+conversation to whatever size the model really gets.
+
 ## Stopping early
 
 While an answer is running, the **Send** button turns into **■ Stop** (web page, Try SHEP and the

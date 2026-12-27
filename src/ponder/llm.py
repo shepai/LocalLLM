@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -53,6 +54,63 @@ class OllamaClient:
         # unloads the previous one first, so the next isn't squeezed half onto the CPU
         self.swap: Optional[Any] = None
         self._last: Optional[str] = None
+        # fit_ctx(model, wanted) -> a context that fits the GPU (set by the Assistant when it knows the VRAM)
+        self.fit_ctx: Optional[Any] = None
+        # on_note(text): tell the person about a change, e.g. a smaller context after a crash
+        self.on_note: Optional[Any] = None
+        self.caps_file: Optional[str] = None      # where crash-learned limits are kept (~/.shep/ctx_limits.json)
+        self._caps: Optional[Dict[str, int]] = None
+
+    # -- context size --------------------------------------------------------
+    CTX_STEPS = (32768, 24576, 16384, 12288, 8192, 6144, 4096)
+
+    def _caps_path(self) -> str:
+        if self.caps_file:
+            return self.caps_file
+        home = os.environ.get("SHEP_HOME") or os.path.join(os.path.expanduser("~"), ".shep")
+        return os.path.join(home, "ctx_limits.json")
+
+    def ctx_caps(self) -> Dict[str, int]:
+        """The largest context each model ran at without crashing (learned from crashes)."""
+        if self._caps is None:
+            try:
+                with open(self._caps_path(), encoding="utf-8") as f:
+                    raw = json.load(f)
+                self._caps = {str(k): int(v) for k, v in raw.items() if int(v) >= 2048}
+            except (OSError, ValueError, TypeError, AttributeError):
+                self._caps = {}
+        return self._caps
+
+    def _save_cap(self, model: str, ctx: int) -> None:
+        caps = self.ctx_caps()
+        caps[model] = ctx
+        try:
+            os.makedirs(os.path.dirname(self._caps_path()), exist_ok=True)
+            with open(self._caps_path(), "w", encoding="utf-8") as f:
+                json.dump(caps, f, indent=1)
+        except OSError:
+            pass
+
+    def context_for(self, model: str, wanted: Optional[int] = None) -> int:
+        """The context this model will really get: the one asked for, made to fit the GPU, and never
+        above a size it crashed at before."""
+        ctx = int(wanted or self.num_ctx)
+        cap = self.ctx_caps().get(model)
+        if cap:
+            ctx = min(ctx, cap)
+        if self.fit_ctx:
+            try:
+                ctx = min(ctx, int(self.fit_ctx(model, ctx)))
+            except Exception:
+                pass
+        return max(2048, ctx)
+
+    def _note(self, text: str) -> None:
+        if self.on_note:
+            try:
+                self.on_note(text)
+            except Exception:
+                pass
 
     supports_streaming = True   # chat(..., on_token=...) streams the reply
     supports_options = True     # chat(..., num_ctx=...) sets the context per call
@@ -100,7 +158,7 @@ class OllamaClient:
             "messages": messages,
             "stream": on_token is not None,
             "keep_alive": self.keep_alive,
-            "options": {"temperature": temperature, "num_ctx": num_ctx or self.num_ctx},
+            "options": {"temperature": temperature, "num_ctx": self.context_for(model, num_ctx)},
         }
         if max_tokens:
             payload["options"]["num_predict"] = max_tokens
@@ -129,23 +187,45 @@ class OllamaClient:
         msg = data.get("message", {})
         return ChatResponse(content=msg.get("content", ""), thinking=msg.get("thinking", "") or "")
 
+    CRASH = ("process has terminated", "CUDA error", "unexpectedly stopped", "out of memory", "cudaMalloc",
+             "failed to allocate", "exit status 0xc0000409")
+
     def _send_once_more_if_crashed(self, send: Any, payload: Dict[str, Any], on_token: Any) -> Dict[str, Any]:
-        """Ollama's model process sometimes crashes while loading (on Windows often a CUDA error when
-        GPU memory is tight). Unload everything, wait a moment and try once more."""
-        try:
-            return send(payload, on_token)
-        except LLMError as e:
-            if "process has terminated" not in str(e) and "CUDA error" not in str(e):
-                raise
-            for m in self.loaded():
-                self.unload(str(m.get("name") or m.get("model") or ""))
-            time.sleep(3)
+        """Ollama's model process sometimes crashes while loading, often because GPU memory is tight
+        (on Windows a CUDA error). Unload everything and try again: first at the same size, then with a
+        smaller context each time (16K -> 12K -> 8K -> 6K -> 4K). A size that worked after a crash is
+        remembered for that model, so the next question starts there."""
+        model = str(payload.get("model"))
+        first: Optional[LLMError] = None
+        tried_same = False
+        while True:
             try:
-                return send(payload, on_token)
-            except LLMError as e2:
-                raise LLMError(f"{e2}\n\nOllama's model process crashed twice loading {payload.get('model')}. "
-                               "Restart Ollama (quit it from the system tray and open it again); if it keeps "
-                               "happening, update the NVIDIA driver and Ollama, or set OLLAMA_MAX_LOADED_MODELS=1.") from e
+                data = send(payload, on_token)
+                if first is not None and payload["options"]["num_ctx"] < self._first_ctx:
+                    self._save_cap(model, payload["options"]["num_ctx"])
+                return data
+            except LLMError as e:
+                if not any(s in str(e) for s in self.CRASH):
+                    raise
+                if first is None:
+                    first, self._first_ctx = e, int(payload["options"]["num_ctx"])
+                for m in self.loaded():
+                    self.unload(str(m.get("name") or m.get("model") or ""))
+                time.sleep(3)
+                ctx = int(payload["options"]["num_ctx"])
+                smaller = next((s for s in self.CTX_STEPS if s < ctx), None)
+                if not tried_same:
+                    tried_same = True             # a one-off hiccup: try the same size once
+                    continue
+                if smaller is None or smaller < 4096:
+                    raise LLMError(f"{e}\n\nOllama's model process kept crashing on {model}, down to a "
+                                   f"{ctx // 1024}K context. Restart Ollama (quit it from the system tray and open "
+                                   "it again); if it keeps happening, update the NVIDIA driver and Ollama, or set "
+                                   "OLLAMA_MAX_LOADED_MODELS=1.") from first
+                payload["options"]["num_ctx"] = smaller
+                self._note(f"{model} crashed loading with a {ctx // 1024}K context: trying again with "
+                           f"{smaller // 1024}K (SHEP remembers this for next time)")
+    _first_ctx = 0
 
     def unload(self, model: str) -> None:
         """Free a model's GPU memory now (keep_alive 0)."""

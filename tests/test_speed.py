@@ -227,7 +227,10 @@ def test_ollama_crash_is_retried_and_models_swap(monkeypatch):
     c.swap = lambda a, b: True                 # the two models don't fit together
     c.chat("vision:8b", [{"role": "user", "content": "hi"}])
     assert unloaded[-1] == "big:14b"
-    state["crash"] = 2
+    state["crash"] = 2                          # crashes twice, then works at a smaller context
+    c.caps_file = "/nonexistent-dir/caps.json"
+    assert c.chat("vision:8b", [{"role": "user", "content": "hi"}]).content == "ok"
+    state["crash"] = 99
     import pytest
-    with pytest.raises(LLMError, match="crashed twice"):
+    with pytest.raises(LLMError, match="kept crashing"):
         c.chat("vision:8b", [{"role": "user", "content": "hi"}])

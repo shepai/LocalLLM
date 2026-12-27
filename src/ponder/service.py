@@ -21,6 +21,22 @@ from .scratchpad import EventHandler
 from .search import SearchBackend
 
 
+def fit_context(model: str, wanted: int, vram: float, sizes: Optional[Dict[str, int]]) -> int:
+    """The biggest context (up to `wanted`) at which `model` fits in the GPU on its own. If even the
+    smallest doesn't fit, it's going to run partly on the CPU anyway: keep what was asked for."""
+    from .gpu import need_gb
+    steps = [s for s in (32768, 24576, 16384, 12288, 8192, 6144, 4096) if s <= wanted] or [wanted]
+    if wanted not in steps:
+        steps.insert(0, wanted)
+    for ctx in steps:
+        need = need_gb([model], ctx, sizes)
+        if need is None:
+            return wanted                  # size unknown: don't guess
+        if need <= vram * 0.97:
+            return ctx
+    return wanted
+
+
 class Assistant:
     def __init__(
         self,
@@ -106,6 +122,8 @@ class Assistant:
             return
         ctx = c.num_ctx
         self.llm.swap = lambda a, b: not fits([a, b], ctx, vram, sizes)
+        if hasattr(self.llm, "fit_ctx") and "num_ctx" not in c.explicit_models:
+            self.llm.fit_ctx = lambda model, wanted: fit_context(model, wanted, vram, sizes)
 
     def _share_note(self, c: Config) -> Optional[str]:
         """If the main and fast models won't fit in VRAM together, use the main model for both
@@ -201,6 +219,8 @@ class Assistant:
         `personality` is the settings screen's {"traits", "user_name", "extra"} (use_name=False ignores the name)."""
         from .cancel import check, guarded
         on_event = guarded(on_event, cancel) if cancel is not None else on_event
+        if hasattr(self.llm, "on_note"):
+            self.llm.on_note = (lambda text: on_event("models", text, {})) if on_event else None
         on_token = guarded(on_token, cancel) if (cancel is not None and on_token) else on_token
         persona = self.persona.customised(personality, use_name=use_name)
         chat_mode, resolved = self.resolve_mode(mode)
@@ -219,6 +239,15 @@ class Assistant:
                          "(or --lite / full) gets the newer ones", {})
         if share_note and on_event:
             on_event("models", share_note, {})
+        if on_event and hasattr(self.llm, "context_for"):
+            main = config.model
+            got = self.llm.context_for(main, config.num_ctx)
+            if got < config.num_ctx:
+                caps: Dict[str, int] = getattr(self.llm, "ctx_caps", dict)()
+                why = ("it crashed at a bigger one before" if caps.get(main) == got
+                       else "that's what fits on your GPU")
+                on_event("models", f"{main} uses a {got // 1024}K context ({why}); "
+                         f"the mode asks for {config.num_ctx // 1024}K", {})
         if not self._slots.acquire(blocking=False):
             with self._lock:
                 self._waiting += 1

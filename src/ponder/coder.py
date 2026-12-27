@@ -354,11 +354,19 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             problems.append(f"Couldn't copy {f.path} into the project folder: {e}")
     before = ws.files()          # after copying attachments in: only what the work makes or changes comes back
     system = SYSTEM.format(voice=r.persona.voice(), today=r._today(), mode_prompt=r._mode_prompt())
+    # Everything the model sees, plus what it writes back, has to fit in its context (num_ctx tokens).
+    # If it doesn't, Ollama silently drops the START of the conversation: the instructions and the task.
+    num_ctx = int(getattr(c, "num_ctx", 8192) or 8192)
+    if hasattr(r.llm, "context_for"):
+        num_ctx = int(r.llm.context_for(c.model_for("writer"), num_ctx))     # after GPU fitting / crash limits
+    reply_tokens = max(1024, min(4096, num_ctx // 3))
+    budget = max(9_000, int((num_ctx - reply_tokens - 400) * 3.2))     # ~3.2 characters a token for code
     recent = earlier_messages(history)
-    code = current_code(ws)
+    code = current_code(ws, limit=max(3_000, int(budget * 0.3)))
+    listing = ws.listing(40 if budget < 20_000 else 80)
     task = ((f"Earlier in this chat (for context only; results there are from older runs and may be out of "
              f"date):\n{recent}\n\n" if recent else "")
-            + f"Files in the project folder now:\n{ws.listing()}\n\n"
+            + f"Files in the project folder now:\n{listing}\n\n"
             + (f"Their current contents:\n{code}\n\n" if code else "")
             + (f"Just attached (now in the folder): {', '.join(put)}\n\n" if put else "")
             + f"THE USER'S NEW REQUEST, which is what to do now:\n{original}\n\n"
@@ -370,10 +378,12 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
     steps = STEPS.get(c.effort, 18)
     answer = ""
     failed: Dict[str, Tuple[str, int]] = {}     # command -> (files when it last failed, failures in a row)
-    budget = max(12_000, int(getattr(c, "num_ctx", 8192) * 2.6))
     opts = r._llm_options()
     if opts:
-        opts["max_tokens"] = 4096
+        opts["max_tokens"] = reply_tokens
+    if num_ctx < 12_000:
+        r.trace.log("code", f"context is {num_ctx // 1024}K tokens: older steps get shortened sooner "
+                    "(16K or more is better for work on a repo)")
     bad_json = 0
     stale: List[str] = []           # scripts changed since they last ran
     pushed_back = 0
@@ -513,7 +523,7 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
         note = f"\n\n({left} step{'s' if left != 1 else ''} left.)" if left <= 3 else ""
         if i and i % 6 == 0:
             note += reminder(original)              # long runs: keep the request in view
-        messages.append({"role": "user", "content": "Result:\n" + trim(result, 8000) + note})
+        messages.append({"role": "user", "content": "Result:\n" + trim(result, min(8000, budget // 4)) + note})
     if not answer:
         r.trace.log("code", "out of steps: writing up where it got to")
         messages.append({"role": "user", "content": "Stop here. Reply with the finish action: say what you did, "
