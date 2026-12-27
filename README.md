@@ -249,6 +249,12 @@ file is in the download zip.
   repo's files. A command that has failed twice is refused until a file changes, and a timeout comes
   with the reason (e.g. "example.py uses mujoco.viewer"). Long jobs such as training can ask for a
   longer limit than the usual 3 minutes (up to 30).
+- **Not giving up early:** an answer that only says what to try next ("Next, I'll investigate…", "you
+  may want to adjust…") is sent back while there are steps left, with the request shown again. Three
+  errors of the same kind in a row (say AttributeError) tell it to stop guessing and use `inspect`,
+  which runs a little setup code and lists what an object really has (its type, the attributes
+  matching a word, their values and its docs). A downloaded repo stays in the project folder and
+  isn't sent back as "files written".
 - **Checking its work:** scripts must print their key numbers (the model can't see plots). Before
   answering, SHEP shows the model the request, the last output and, if it drew a plot, a description
   of the plot from the vision model, and asks it to check every part of the request was done and the

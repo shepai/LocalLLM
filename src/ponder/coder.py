@@ -20,8 +20,8 @@ if TYPE_CHECKING:
 STEPS = {"low": 10, "medium": 18, "high": 28, "extra": 40}
 MAX_OUT_FILES, MAX_OUT_FILE, MAX_OUT_TOTAL = 40, 50_000_000, 200_000_000
 
-ACTIONS = ["write_file", "run", "read_file", "list_files", "search_code", "download", "search_web", "read_url",
-           "finish"]
+ACTIONS = ["write_file", "run", "read_file", "list_files", "search_code", "inspect", "download", "search_web",
+           "read_url", "finish"]
 ACTION_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -34,6 +34,8 @@ ACTION_SCHEMA: Dict[str, Any] = {
         "url": {"type": "string"},
         "query": {"type": "string"},
         "timeout": {"type": "integer"},
+        "code": {"type": "string"},
+        "expr": {"type": "string"},
     },
     "required": ["action"],
 }
@@ -48,6 +50,10 @@ Reply with ONE JSON object per turn, choosing one action:
   {{"thought": "...", "action": "read_file", "path": "data.csv"}}
   {{"thought": "...", "action": "list_files", "path": "repo/sim"}}   (a folder's files; no path = everything)
   {{"thought": "...", "action": "search_code", "query": "actuator", "path": "repo"}}   (lines that contain it)
+  {{"thought": "...", "action": "inspect", "code": "import mujoco\nm = mujoco.MjModel.from_xml_path('robot.xml')",
+    "expr": "m.actuator(0)", "query": "range"}}
+      (runs the code, then shows what expr really is: its type, its attributes containing the query,
+       their values, and its docs. Use it instead of guessing attribute names.)
   {{"thought": "...", "action": "download", "url": "https://github.com/owner/repo", "path": "repo"}}
       (a GitHub repo comes as its files in that folder; a .zip is unpacked; anything else is saved)
   {{"thought": "...", "action": "search_web", "query": "tensorflow supported python versions"}}
@@ -80,13 +86,20 @@ Working with someone else's code (a downloaded repo, attached files):
   in your own files next to it.
 - Follow the user's instructions about what to run and what not to. If they say don't run something,
   don't.
+- Don't guess an API. If you're not sure what an object has (a MuJoCo model, an actuator, a sensor),
+  inspect it first. AttributeError means you guessed: inspect, don't guess again.
+- Keep going until it works. "Next I'll…" or "you may want to…" is not an answer while you have
+  steps left: do the next step yourself. If a result doesn't reach the goal (the robot barely moves,
+  the fitness doesn't improve), find out why (units, gains, ranges, signs) and fix it.
 
 Things that never finish here (there's no screen and no keyboard): mujoco.viewer / launch_passive,
 plt.show(), cv2.imshow, pygame windows, input(), `while True` loops, gym render_mode="human".
 Run a fixed number of steps and save results to files instead. MuJoCo: load with
 mujoco.MjModel.from_xml_path("..."), make mujoco.MjData(model), set data.ctrl[i] for the actuators
 (model.nu of them, names via mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, i)), call
-mujoco.mj_step(model, data) N times, record data.qpos / data.xpos; for pictures or a video use
+mujoco.mj_step(model, data) N times, record data.qpos / data.xpos (a body's position:
+data.body("name").xpos). Limits and strength per actuator: model.actuator_ctrlrange[i],
+model.actuator_gear[i] (send ctrl inside the range); sensors: data.sensor("name").data; for pictures or a video use
 mujoco.Renderer(model, 480, 640) with renderer.update_scene(data) and renderer.render(), saving frames
 with imageio or PIL.
 
@@ -250,8 +263,55 @@ def check_prompt(r: "Researcher", ws: Workspace, before: Dict[str, Tuple[int, fl
             "that never change, totals over a limit, NaN, errors or warnings, a plot that doesn't match the "
             "printed numbers.\n"
             "3. If the user asked a question, does your answer explain it with these numbers?\n"
+            "4. Does the result actually reach the goal (e.g. the robot really moves and follows the light, "
+            "the plot shows a real path)? If not, it's not finished: find out why and fix it.\n"
             "If anything is wrong or unchecked, fix the code (or add prints) and rerun. If it's all right, "
             "finish, and quote the real numbers from the output in your answer.")
+
+
+GIVE_UP = re.compile(r"\b(next,? I(?:'ll| will)|I(?:'ll| will) (?:need to |now )?(?:investigate|look into|try|check|"
+                     r"fix|adjust)|to proceed,? (?:I|you)|you (?:may|might|could) (?:want|need) to|consider "
+                     r"(?:optimi[sz]ing|adjusting|increasing|using))\b", re.I)
+
+INSPECT = """
+import inspect as _i, json as _j, sys as _s
+_q = {query!r}.lower()
+_o = eval({expr!r}) if {expr!r} else None
+print("type:", type(_o).__module__ + "." + type(_o).__qualname__ if _o is not None else "(no expr)")
+if _o is not None:
+    try:
+        print("value:", repr(_o)[:400])
+    except Exception as _e:
+        print("value: (can't show:", _e, ")")
+    _names = [n for n in dir(_o) if not n.startswith("_")]
+    _hits = [n for n in _names if _q in n.lower()] if _q else _names
+    print(f"{{len(_names)}} attributes" + (f", {{len(_hits)}} containing {query!r}" if _q else "") + ":")
+    for _n in _hits[:80]:
+        try:
+            _v = getattr(_o, _n)
+            _r = "(method)" if callable(_v) else repr(_v)[:160]
+        except Exception as _e:
+            _r = f"(error: {{_e}})"
+        print(" ", _n, "=", _r)
+    if _q and not _hits:
+        print("nothing matches; all attributes:", ", ".join(_names[:150]))
+    _d = _i.getdoc(type(_o) if not callable(_o) else _o) or ""
+    if _d:
+        print("docs:", _d[:1200])
+"""
+
+
+def inspect_object(ws: Workspace, code: str, expr: str, query: str) -> str:
+    """Run setup code, then describe what `expr` really is, with the folder's Python and venv."""
+    script = (code or "") + "\n" + INSPECT.format(expr=expr.strip(), query=query.strip())
+    try:
+        compile(script, "inspect", "exec")
+    except SyntaxError as e:
+        return f"Couldn't run that: SyntaxError in the code: {e.msg} (line {e.lineno})"
+    r = ws._exec([ws.python(), "-c", script], f"inspect {expr or '(code)'}", ws.run_timeout, log=False,
+                 venv=ws.venv if ws.active else None)
+    head = "" if r.ok else ("timed out\n" if r.code is None else f"exit {r.code}\n")
+    return head + trim(r.output, 6000)
 
 
 def _int(v: Any) -> Optional[int]:
@@ -378,6 +438,9 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
     steps = STEPS.get(c.effort, 18)
     answer = ""
     failed: Dict[str, Tuple[str, int]] = {}     # command -> (files when it last failed, failures in a row)
+    downloaded: List[str] = []                  # folders/files fetched this message (not "files written")
+    errors: List[str] = []                      # the last line of each failed run, newest last
+    gave_up = 0
     opts = r._llm_options()
     if opts:
         opts["max_tokens"] = reply_tokens
@@ -421,6 +484,16 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
                 r.trace.log("code", "not finished yet: " + why.split(".")[0].lower())
                 messages.append({"role": "user", "content": why})
                 continue
+            text = str(step.get("answer") or "")
+            if GIVE_UP.search(text) and steps - i > 2 and gave_up < 2:
+                gave_up += 1
+                r.trace.log("code", "not finished: the answer only says what to try next")
+                messages.append({"role": "user", "content": (
+                    f"Your answer says what you or the user could try next, but the task isn't done and you have "
+                    f"{steps - i - 1} steps left. Do it now: take the next step yourself (inspect the objects you're "
+                    "unsure about, change the code, rerun). Finish only when it works, or when you've tried and can "
+                    "show exactly what blocks it." + reminder(original))})
+                continue
             if ran_ok and checks < max_checks and changed_since_check:
                 checks += 1
                 changed_since_check = False
@@ -454,6 +527,9 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
                 result = ws.tree(folder, depth=6, limit=200) if folder.strip(" ./") else ws.listing(150)
             except ValueError as e:
                 result = f"Couldn't list {folder}: {e}"
+        elif action == "inspect":
+            result = inspect_object(ws, str(step.get("code") or ""), str(step.get("expr") or ""),
+                                    str(step.get("query") or ""))
         elif action == "search_code":
             try:
                 result = ws.grep(str(step.get("query") or ""), str(step.get("path") or ""))
@@ -463,7 +539,9 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             url = str(step.get("url") or "").strip()
             try:
                 result = ws.download(url, str(step.get("path") or ""))
-                result += "\n" + ws.listing(40)
+                m = re.search(r"files into (\S+?)/?\n", result) or re.search(r"^downloaded (\S+) \(", result)
+                if m:
+                    downloaded.append(m.group(1))
             except Exception as e:
                 result = f"Couldn't download {url}: {type(e).__name__}: {e}"
         elif action == "search_web":
@@ -511,6 +589,16 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             hint = error_hint(run, ws)
             if hint:
                 result += "\n\nHint: " + hint
+            if not run.ok and not run.refused:
+                last = next((ln.strip() for ln in reversed(run.output.splitlines()) if ln.strip()), "")
+                errors.append(re.sub(r"'[^']*'", "'…'", last)[:160])
+                kind = errors[-1].split(":", 1)[0]
+                if len(errors) >= 3 and len({e.split(":", 1)[0] for e in errors[-3:]}) == 1 and kind:
+                    result += (f"\n\nThat's the third {kind} in a row. Stop guessing names: use the inspect action "
+                               "to list what really exists on the object (e.g. what an actuator or sensor has), then "
+                               "write the code from that.")
+            else:
+                errors.clear()
             if run.ok or run.refused:
                 failed.pop(key, None)
             else:
@@ -533,7 +621,7 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
         got = parse_json(resp.content or "")
         answer = str(got.get("answer") or "").strip() if isinstance(got, dict) else ""
         answer = answer or "I ran out of steps before finishing. The files so far are attached."
-    out = collect(ws, before, problems)
+    out = collect(ws, before, problems, downloaded)
     if WANTS_IMAGE.search(original) and not any(f.path.lower().endswith((".png", ".jpg", ".jpeg")) for f in out):
         # "show me the plot": nothing new was drawn, so show the latest pictures already in the folder
         pics = sorted(((p, st) for p, st in ws.files().items() if p.lower().endswith((".png", ".jpg", ".jpeg"))),
@@ -542,10 +630,15 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
     return answer, out, problems, list(ws.log)
 
 
-def collect(ws: Workspace, before: Dict[str, Tuple[int, float]], problems: List[str]) -> List[OutputFile]:
-    """Files made or changed during this message."""
+def collect(ws: Workspace, before: Dict[str, Tuple[int, float]], problems: List[str],
+            downloaded: Optional[List[str]] = None) -> List[OutputFile]:
+    """Files made or changed during this message: not what was downloaded (a repo stays in the project
+    folder) and not SHEP's own bookkeeping files."""
     now = ws.files()
-    changed = [p for p, st in now.items() if p not in before or before[p] != st]
+    skip = [d.rstrip("/") + "/" for d in downloaded or []]
+    changed = [p for p, st in now.items() if (p not in before or before[p] != st)
+               and not p.rsplit("/", 1)[-1].startswith(".shep")
+               and not any(p.startswith(d) or p == d.rstrip("/") for d in skip)]
     changed.sort(key=lambda p: (not p.lower().endswith((".png", ".jpg", ".jpeg", ".stl")), p))
     out: List[OutputFile] = []
     total = 0

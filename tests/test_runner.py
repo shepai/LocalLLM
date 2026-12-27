@@ -486,3 +486,65 @@ def test_the_loop_fits_its_context_with_room_to_reply(tmp_path):
         "plot sin(x) and tell me the peak", mode="code", workspace=tmp_path / "ws")
     assert sizes and max(sizes) <= (8192 - 2730 - 400) * 3.2 + 2000      # input chars, with the reply's room left
     assert set(budgets) <= {2730, None}
+
+
+def test_inspect_shows_what_an_object_really_has(tmp_path):
+    from ponder.coder import inspect_object
+    ws = Workspace(tmp_path / "ws")
+    out = inspect_object(ws, "class Act:\n    ctrlrange = (-1.0, 1.0)\n    gear = 5\na = Act()", "a", "range")
+    assert "type: __main__.Act" in out and "ctrlrange = (-1.0, 1.0)" in out and "gear" not in out.split("docs:")[0]
+    assert "nothing matches; all attributes: ctrlrange, gear" in inspect_object(ws, "class A:\n    ctrlrange=1\n    gear=2\na=A()", "a", "zzz")
+    assert "SyntaxError" in inspect_object(ws, "def (", "x", "")
+
+
+class GivesUpLLM(CoderLLM):
+    def chat(self, model, messages, *, temperature=0.7, schema=None, think=None, **kw):
+        if "Reply with ONE JSON object per turn" not in messages[0]["content"]:
+            return super().chat(model, messages, temperature=temperature, schema=schema, think=think)
+        last = messages[-1]["content"]
+        self.steps.append(last)
+        acts = [m for m in messages if m["role"] == "assistant"]
+        if len(acts) == 0:
+            return ChatResponse(json.dumps({"action": "write_file", "path": "plot.py", "content": PLOT}))
+        if len(acts) == 1:
+            return ChatResponse(json.dumps({"action": "run", "command": "python plot.py"}))
+        if "task isn't done" in last:
+            return ChatResponse(json.dumps({"action": "finish", "answer": "Fixed: the peak is 1.0, see sine.png."}))
+        return ChatResponse(json.dumps({"action": "finish",
+                                        "answer": "The plot looks odd. Next, I'll investigate the scaling."}))
+
+
+def test_answers_that_only_say_what_to_do_next_are_sent_back(tmp_path):
+    llm = GivesUpLLM()
+    res = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "plot sin x", mode="code", effort="low", workspace=tmp_path / "ws")
+    assert any("task isn't done" in s for s in llm.steps)
+    assert res.answer.startswith("Fixed: the peak is 1.0")
+
+
+def test_downloaded_repos_are_not_listed_as_written_files(tmp_path, monkeypatch):
+    import io
+    import zipfile
+    import ponder.models_online as MO
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("Bot-main/README.md", "# Bot")
+        z.writestr("Bot-main/sim/robot.xml", "<mujoco/>")
+    monkeypatch.setattr(MO, "_get", lambda url, *a, **k: buf.getvalue())
+
+    class Downloader(CoderLLM):
+        def chat(self, model, messages, *, temperature=0.7, schema=None, think=None, **kw):
+            if "Reply with ONE JSON object per turn" not in messages[0]["content"]:
+                return super().chat(model, messages, temperature=temperature, schema=schema, think=think)
+            n = len([m for m in messages if m["role"] == "assistant"])
+            acts = [{"action": "download", "url": "https://github.com/me/Bot"},
+                    {"action": "write_file", "path": "plot.py", "content": PLOT},
+                    {"action": "run", "command": "python plot.py"},
+                    {"action": "finish", "answer": "Done."}]
+            return ChatResponse(json.dumps(acts[min(n, 3)]))
+    res = Assistant(Config(), llm=Downloader(), search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "download the repo and plot sin x", mode="code", effort="low", workspace=tmp_path / "ws")
+    paths = [f.path for f in res.files]
+    assert "plot.py" in paths and "sine.png" in paths
+    assert not any(p.startswith("Bot/") or p.startswith(".shep") for p in paths)
+    assert (tmp_path / "ws" / "Bot" / "sim" / "robot.xml").exists()
