@@ -286,7 +286,8 @@ def check_prompt(r: "Researcher", ws: Workspace, before: Dict[str, Tuple[int, fl
             "finish, and quote the real numbers from the output in your answer.")
 
 
-GIVE_UP = re.compile(r"\b(next,? I(?:'ll| will)|I(?:'ll| will) (?:need to |now )?(?:investigate|look into|try|check|"
+GIVE_UP = re.compile(r"\b(next,? I(?:'ll| will)|in the next (?:turn|message|reply)|I(?:'ll| will) (?:send|write|finish|"
+                     r"continue|complete) (?:the rest|it|that|this)|I(?:'ll| will) (?:need to |now )?(?:investigate|look into|try|check|"
                      r"fix|adjust)|to proceed,? (?:I|you)|you (?:may|might|could) (?:want|need) to|consider "
                      r"(?:optimi[sz]ing|adjusting|increasing|using))\b", re.I)
 
@@ -559,6 +560,43 @@ def tests_md(runs: List[RunResult]) -> str:
     return ""
 
 
+def salvage_file(text: str) -> Optional[Tuple[str, str, str]]:
+    """From a write_file / append_file reply that was cut off, recover (action, path, content so far),
+    keeping only whole lines. None if there's nothing usable."""
+    a = re.search(r'"action"\s*:\s*"(write_file|append_file)"', text)
+    p = re.search(r'"path"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
+    c = re.search(r'"content"\s*:\s*"', text)
+    if not (a and p and c):
+        return None
+    raw = text[c.end():]
+    k, closed = 0, False
+    while k < len(raw):                 # find the end of the JSON string, if it got that far
+        ch = raw[k]
+        if ch == "\\":
+            k += 2
+            continue
+        if ch == '"':
+            closed = True
+            break
+        k += 1
+    raw = raw[:k] if closed else raw[: raw.rfind("\\n") + 2 if "\\n" in raw else 0]
+    if not raw:
+        return None
+    try:
+        content = json.loads('"' + raw + '"')
+    except ValueError:
+        return None
+    if not closed:
+        content = content[: content.rfind("\n") + 1] if "\n" in content else ""
+    if not content.strip():
+        return None
+    try:
+        path = json.loads('"' + p.group(1) + '"')
+    except ValueError:
+        return None
+    return a.group(1), path, content
+
+
 def describe_action(step: Dict[str, Any]) -> str:
     a = step.get("action")
     if a == "write_file":
@@ -611,7 +649,7 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
     num_ctx = int(getattr(c, "num_ctx", 8192) or 8192)
     if hasattr(r.llm, "context_for"):
         num_ctx = int(r.llm.context_for(c.model_for("writer"), num_ctx))     # after GPU fitting / crash limits
-    reply_tokens = max(1024, min(4096, num_ctx // 3))
+    reply_tokens = max(1024, min(8192, num_ctx // 3))
     budget = max(9_000, int((num_ctx - reply_tokens - 400) * 3.2))     # ~3.2 characters a token for code
     recent = earlier_messages(history)
     code = current_code(ws, limit=max(3_000, int(budget * 0.3)))
@@ -655,9 +693,38 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
         text = re.sub(r"<think>.*?</think>", "", resp.content or "", flags=re.S).strip()
         step = parse_json(text)
         if not isinstance(step, dict) or step.get("action") not in ACTIONS:
-            bad_json += 1
             cut = getattr(resp, "done_reason", "") == "length" or (
                 text.startswith("{") and len(text) > reply_tokens * 2.5)
+            saved = salvage_file(text) if cut else None
+            if saved:
+                # a long file cut off part way: keep what arrived and have the model carry on from there,
+                # so a big file gets written in pieces and joined up instead of failing every time
+                act, path, part = saved
+                try:
+                    p = ws.path(path)
+                    old_text = p.read_text(encoding="utf-8", errors="replace") if (act == "append_file" and p.exists()) else ""
+                    part, _ = clean_content(path, part)
+                    joined = old_text + ("" if not old_text or old_text.endswith("\n") else "\n") + part
+                    ws.write(path, joined)
+                    if path.lower().endswith(".py"):
+                        stale.append(path)
+                        changed_since_check = True
+                    lines = joined.splitlines()
+                    tail = "\n".join(f"{k + 1:5d}| {lines[k]}" for k in range(max(0, len(lines) - 4), len(lines)))
+                    r.trace.log("code", f"reply cut off: kept the first {len(lines)} lines of {path}, carrying on")
+                    messages += [{"role": "assistant", "content": text[:800] + " …[cut off]"},
+                                 {"role": "user", "content": (
+                                     f"Your reply was cut off at the length limit, but I kept what arrived: {path} "
+                                     f"now has {len(lines)} lines and ends with:\n{tail}\n"
+                                     f"Carry on: append_file the NEXT part of {path}, starting right after line "
+                                     f"{len(lines)} (don't repeat what's there). Keep each reply under about "
+                                     f"{int(reply_tokens * 2.2):,} characters, and keep appending until the file is "
+                                     "complete; then run it.")}]
+                    bad_json = 0
+                    continue
+                except (ValueError, OSError):
+                    pass
+            bad_json += 1
             r.trace.log("code", "the model's reply was cut off at the length limit" if cut else
                         "the model's reply wasn't a valid action: asking again")
             if bad_json >= 4:
@@ -880,8 +947,9 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
         messages.append({"role": "user", "content": "Result:\n" + trim(result, min(8000, budget // 4)) + note})
     if not answer:
         r.trace.log("code", "out of steps: writing up where it got to")
-        messages.append({"role": "user", "content": "Stop here. Reply with the finish action: say what you did, "
-                                                    "what worked, and what's left."})
+        messages.append({"role": "user", "content": "Stop here: no steps are left. Reply with the finish action: say "
+                                                    "what you did, what works (with the real numbers), and what's "
+                                                    "left. Don't promise to do more later."})
         resp = r.llm.chat(model, _clip_history(messages, budget), temperature=0.2, schema=ACTION_SCHEMA,
                           think=False, **opts)
         got = parse_json(resp.content or "")

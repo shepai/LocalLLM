@@ -627,7 +627,7 @@ class CutOffLLM(CoderLLM):
         self.steps.append(last)
         if "cut off at the length limit" in last:
             return ChatResponse(json.dumps({"action": "finish", "answer": "OK, smaller pieces next time."}))
-        return ChatResponse('{"action": "write_file", "path": "big.py", "content": "x = 1\\n' + "y" * 500,
+        return ChatResponse('{"action": "edit_file", "path": "big.py", "old": "x = 1", "new": "' + "y" * 500,
                             done_reason="length")
 
 
@@ -697,3 +697,40 @@ def test_big_jobs_on_high_effort_start_with_a_plan(tmp_path):
         "write a simulation of a falling ball, then evolve the drop height", mode="code", effort="high",
         workspace=tmp_path / "ws")
     assert "plan it first" in llm.steps[1] and "PLAN.md" in llm.steps[1]
+
+
+LONG = "".join(f"x{k} = {k}\n" for k in range(60)) + "print('total', sum([" + ", ".join(f"x{k}" for k in range(60)) + "]))\n"
+
+
+class LongFileLLM(CoderLLM):
+    """Writes a long file that gets cut off, then appends the rest when told what arrived."""
+
+    def chat(self, model, messages, *, temperature=0.7, schema=None, think=None, **kw):
+        if "Reply with ONE JSON object per turn" not in messages[0]["content"]:
+            return super().chat(model, messages, temperature=temperature, schema=schema, think=think)
+        last = messages[-1]["content"]
+        self.steps.append(last)
+        lines = LONG.splitlines(keepends=True)
+        if "I kept what arrived" in last:
+            n = int(re.search(r"now has (\d+) lines", last).group(1))
+            return ChatResponse(json.dumps({"action": "append_file", "path": "long.py", "content": "".join(lines[n:])}))
+        if last.startswith("Result:\nappended to long.py"):
+            return ChatResponse(json.dumps({"action": "run", "command": "python long.py"}))
+        if "total 1770" in last:
+            return ChatResponse(json.dumps({"action": "finish", "answer": "Done: total 1770."}))
+        full = json.dumps({"action": "write_file", "path": "long.py", "content": LONG})
+        return ChatResponse(full[: len(full) // 2], done_reason="length")       # cut off half way
+
+
+def test_a_cut_off_file_is_kept_and_continued(tmp_path):
+    from ponder.coder import salvage_file
+    import re as _re
+    globals()["re"] = _re
+    llm = LongFileLLM()
+    res = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "run a long script", mode="code", effort="low", workspace=tmp_path / "ws")
+    assert (tmp_path / "ws" / "long.py").read_text() == LONG                  # joined back together exactly
+    assert res.answer.startswith("Done: total 1770.")
+    full = json.dumps({"action": "write_file", "path": "a.py", "content": "line one\nline two\nline three"})
+    assert salvage_file(full[:-5]) == ("write_file", "a.py", "line one\nline two\n")   # only whole lines
+    assert salvage_file('{"action": "run", "command": "python x.py"') is None

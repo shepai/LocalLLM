@@ -263,8 +263,9 @@ file is in the download zip.
   unrecognized attribute 'type' / Element 'actuator', line 19"). If the same error happens twice,
   SHEP searches the web for it (with the library's name) and adds what the top pages say, so the
   model can fix it the documented way. Fixes go through `edit_file` (change just the broken lines)
-  instead of rewriting whole files, and long files are written in parts (`append_file`), so a reply
-  never gets cut off half way; if one is, the model is told why and how to avoid it.
+  instead of rewriting whole files, and long files are written in parts (`append_file`). If a reply
+  writing a file still gets cut off at the length limit, SHEP keeps every whole line that arrived and
+  has the model carry on from the next line, so big files get written in pieces and joined up.
 - **Not giving up early:** an answer that only says what to try next ("Next, I'll investigate…", "you
   may want to adjust…") is sent back while there are steps left, with the request shown again. Three
   errors of the same kind in a row (say AttributeError) tell it to stop guessing and use `inspect`,
