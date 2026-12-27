@@ -53,6 +53,7 @@ class RunResult:
     output: str            # stdout and stderr together, trimmed
     seconds: float
     refused: str = ""      # why it wasn't run
+    finished_at: float = 0.0   # wall-clock time it ended (time.time())
 
     def summary(self) -> str:
         if self.refused:
@@ -525,6 +526,7 @@ class Workspace:
                 r = RunResult(shown, p.returncode == 0, p.returncode, trim(out.strip()), time.monotonic() - start)
         except OSError as e:
             r = RunResult(shown, False, None, f"couldn't start: {e}", time.monotonic() - start)
+        r.finished_at = time.time()
         if log:
             self.log.append(r)
         return r

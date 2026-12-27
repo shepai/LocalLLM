@@ -637,3 +637,63 @@ def test_a_cut_off_reply_is_explained(tmp_path):
         "run a big script", mode="code", effort="low", workspace=tmp_path / "ws")
     assert any("edit_file" in s and "cut off" in s for s in llm.steps)
     assert res.answer.startswith("OK, smaller pieces")
+
+
+BALL = "def fall(t, g=9.81):\n    return 0.5 * g * t * t\n\nif __name__ == '__main__':\n    print('10 s:', fall(10))\n"
+BALL_TEST = "from ball import fall\n\ndef test_fall():\n    assert fall(0) == 0\n    assert abs(fall(1) - 4.905) < 1e-9\n"
+VIS = ("import matplotlib\nmatplotlib.use('Agg')\nimport matplotlib.pyplot as plt\nfrom ball import fall\n"
+       "ts = [i / 10 for i in range(30)]\nplt.plot(ts, [fall(t) for t in ts])\nplt.title('fall')\n"
+       "plt.savefig('fall.png')\nprint('saved fall.png')\n")
+
+
+class BuilderLLM(CoderLLM):
+    """Writes code, tries to finish untested, then writes tests, then a plot when asked."""
+
+    def chat(self, model, messages, *, temperature=0.7, schema=None, think=None, **kw):
+        if "Reply with ONE JSON object per turn" not in messages[0]["content"]:
+            return super().chat(model, messages, temperature=temperature, schema=schema, think=think)
+        last = messages[-1]["content"]
+        self.steps.append(last)
+        if "test the code you wrote" in last:
+            return ChatResponse(json.dumps({"action": "write_file", "path": "tests/test_ball.py", "content": BALL_TEST}))
+        if "wrote tests/test_ball.py" in last:
+            return ChatResponse(json.dumps({"action": "run", "command": "pytest -q tests"}))
+        if "would be clearer as a picture" in last:
+            return ChatResponse(json.dumps({"action": "write_file", "path": "visualise.py", "content": VIS}))
+        if "wrote visualise.py" in last:
+            return ChatResponse(json.dumps({"action": "run", "command": "python visualise.py"}))
+        if "wrote ball.py" in last:
+            return ChatResponse(json.dumps({"action": "run", "command": "python ball.py"}))
+        if last.startswith("Result:") or "check your work" in last:
+            return ChatResponse(json.dumps({"action": "finish", "answer": "Done: a ball falls 490.5 m in 10 s."}))
+        return ChatResponse(json.dumps({"action": "write_file", "path": "ball.py", "content": BALL}))
+
+
+def test_code_is_tested_and_visualised_before_finishing(tmp_path):
+    llm = BuilderLLM()
+    res = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "write code to simulate a falling ball", mode="code", effort="medium", workspace=tmp_path / "ws")
+    assert any("test the code you wrote (ball.py)" in s for s in llm.steps)
+    assert any("would be clearer as a picture" in s for s in llm.steps)
+    paths = [f.path for f in res.files]
+    assert "fall.png" in paths and "tests/test_ball.py" in paths and "ball.py" in paths
+    assert "**Tests:** 1 passed" in res.answer
+
+
+def test_writing_code_in_coding_mode_goes_where_it_can_run(tmp_path):
+    from ponder.agent import Researcher
+    from ponder.modes import load_modes
+    r = Researcher(Config(), llm=FakeLLM(), search=FakeSearch(), fetcher=FakeFetcher(),
+                   mode=load_modes().get("code"), workspace=tmp_path / "ws")
+    assert r._wants_run("write a function that merges two sorted lists")
+    assert r._wants_run("build a tetris game in pygame")
+    assert not r._wants_run("what is a closure in python?")
+    assert not r._wants_run("explain how quicksort works")
+
+
+def test_big_jobs_on_high_effort_start_with_a_plan(tmp_path):
+    llm = BuilderLLM()
+    Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "write a simulation of a falling ball, then evolve the drop height", mode="code", effort="high",
+        workspace=tmp_path / "ws")
+    assert "plan it first" in llm.steps[1] and "PLAN.md" in llm.steps[1]

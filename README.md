@@ -249,6 +249,15 @@ file is in the download zip.
   repo's files. A command that has failed twice is refused until a file changes, and a timeout comes
   with the reason (e.g. "example.py uses mujoco.viewer"). Long jobs such as training can ask for a
   longer limit than the usual 3 minutes (up to 30).
+- **Testing and pictures:** in coding mode, anything that writes code (not just "run this") works in
+  the project folder, so it can be run and tested. Before it may finish, code it wrote has to have
+  passing tests: SHEP asks for pytest tests of the main behaviour and edge cases (in `tests/`), runs
+  them and fixes the code until they pass; the answer ends with the result ("**Tests:** 12
+  passed"). When the results are numbers (a simulation, training, an optimiser, data) it's also
+  asked for a plot of them. Low effort skips both.
+- **Big projects:** on high and extra effort a bigger job starts with a `PLAN.md` (files, steps, how
+  each part is tested, what gets plotted) that SHEP ticks off as it goes. Steps per message: low 12,
+  medium 30, high 60, extra 100, so a big project can run for a good while; Stop ends it any time.
 - **Debugging:** a failed run comes back with the full traceback, the lines of your file it points at,
   and the actual error line in the summary (e.g. "ValueError: XML Error: Schema violation:
   unrecognized attribute 'type' / Element 'actuator', line 19"). If the same error happens twice,

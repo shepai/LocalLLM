@@ -18,7 +18,8 @@ from .text import parse_json
 if TYPE_CHECKING:
     from .agent import Researcher
 
-STEPS = {"low": 10, "medium": 18, "high": 28, "extra": 40}
+# steps per message: big projects need room to plan, write, test, fix and visualise
+STEPS = {"low": 12, "medium": 30, "high": 60, "extra": 100}
 MAX_OUT_FILES, MAX_OUT_FILE, MAX_OUT_TOTAL = 40, 50_000_000, 200_000_000
 
 ACTIONS = ["write_file", "edit_file", "append_file", "run", "read_file", "list_files", "search_code", "inspect",
@@ -130,6 +131,10 @@ How to work:
   it up. search_web the exact error with the library's name, read_url its documentation, then fix it
   the documented way. Library versions change, so check rather than trust memory.
 - Check the output really answers the task (numbers look sensible, the file exists).
+- Test what you build: write pytest tests (tests/test_<name>.py) for the main behaviour and edge
+  cases, run `pytest -q`, and fix the code until they pass. Test each piece as you go, not only at
+  the end. Where the results are numbers (a simulation, training, an optimiser, data), also save a
+  plot that shows them.
 - Finish as soon as the task is done: say what you did, the key results (numbers, what the plot
   shows), and the files' names. Don't paste whole files into the answer; they're attached.
 Today is {today}.{mode_prompt}"""
@@ -274,7 +279,8 @@ def check_prompt(r: "Researcher", ws: Workspace, before: Dict[str, Tuple[int, fl
             "that never change, totals over a limit, NaN, errors or warnings, a plot that doesn't match the "
             "printed numbers.\n"
             "3. If the user asked a question, does your answer explain it with these numbers?\n"
-            "4. Does the result actually reach the goal (e.g. the robot really moves and follows the light, "
+            "4. Are there tests for the main behaviour, and do they pass? If not, write or fix them.\n"
+            "5. Does the result actually reach the goal (e.g. the robot really moves and follows the light, "
             "the plot shows a real path)? If not, it's not finished: find out why and fix it.\n"
             "If anything is wrong or unchecked, fix the code (or add prints) and rerun. If it's all right, "
             "finish, and quote the real numbers from the output in your answer.")
@@ -498,6 +504,61 @@ def edit_in_file(ws: Workspace, path: str, old: str, new: str) -> str:
     return f"\"old\" isn't in {path}. read_file it and copy the exact lines you want to change."
 
 
+VISUAL = re.compile(r"\b(plot|graph|chart|visuali[sz]e|show|trajector\w*|fitness|simulat\w*|train\w*|evolv\w*|"
+                    r"optimi[sz]\w*|predict\w*|data|signal|sensor|robot|mujoco|numpy|pandas|torch|sklearn|"
+                    r"matplotlib)\b", re.I)
+BIG = re.compile(r"\b(project|simulat\w*|evolv\w*|genetic|neural|train\w*|app|game|library|package|pipeline|"
+                 r"system|server|api|framework|full|complete|several|multiple|and then|then)\b", re.I)
+
+
+def is_test(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    return name.startswith("test_") or name.endswith("_test.py") or "/tests/" in "/" + path
+
+
+def changed_code(ws: Workspace, before: Dict[str, Tuple[int, float]]) -> List[str]:
+    """.py files made or changed during this message (not in downloads or venvs)."""
+    now = ws.files()
+    return sorted(p for p, st in now.items() if p.endswith(".py") and (p not in before or before[p] != st)
+                  and not p.rsplit("/", 1)[-1].startswith(".shep"))
+
+
+def tests_pass_after(ws: Workspace, code: List[str]) -> bool:
+    """Has a test run passed since the code last changed? (pytest, or a test_*.py script run directly)."""
+    newest = max(((ws.root / p).stat().st_mtime for p in code if (ws.root / p).exists()), default=0.0)
+    for run in reversed(ws.log):
+        words = run.command.split()
+        is_test_run = "pytest" in words or any(is_test(w) for w in words if w.endswith(".py"))
+        if is_test_run and run.ok and getattr(run, "finished_at", 0.0) >= newest:
+            return True
+    return False
+
+
+def new_pictures(ws: Workspace, before: Dict[str, Tuple[int, float]]) -> bool:
+    return any(p.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".svg", ".mp4")) and (p not in before or before[p] != st)
+               for p, st in ws.files().items())
+
+
+def imports_of(ws: Workspace, paths: List[str]) -> str:
+    out = []
+    for p in paths[:8]:
+        try:
+            out += re.findall(r"^\s*(?:import|from)\s+(\w+)", ws.read(p, 100_000), re.M)
+        except ValueError:
+            pass
+    return " ".join(out)
+
+
+def tests_md(runs: List[RunResult]) -> str:
+    """The last test run's summary line (e.g. "12 passed in 0.4s")."""
+    for x in reversed(runs):
+        if "pytest" in x.command.split() and not x.refused:
+            m = re.findall(r"=*\s*(\d+ (?:passed|failed|error)[^=\n]*?)\s*=*\s*$", x.output, re.M)
+            line = m[-1].strip() if m else ("passed" if x.ok else "failed")
+            return f"\n\n**Tests:** {line}" + ("" if x.ok else " (still failing)")
+    return ""
+
+
 def describe_action(step: Dict[str, Any]) -> str:
     a = step.get("action")
     if a == "write_file":
@@ -584,7 +645,10 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
     pushed_back = 0
     checks = 0                      # "check your work" steps so far
     changed_since_check = True      # code changed since the last check (a re-check is worth it)
-    max_checks = {"low": 0, "medium": 1}.get(c.effort, 2)
+    max_checks = {"low": 0, "medium": 1, "high": 2}.get(c.effort, 3)
+    want_tests = c.effort != "low"
+    want_plan = c.effort in ("high", "extra")
+    asked_tests = asked_vis = asked_plan = 0
     for i in range(steps):
         resp = r.llm.chat(model, _clip_history(messages, budget), temperature=0.2, schema=ACTION_SCHEMA,
                           think=False, **opts)
@@ -607,6 +671,19 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
                          {"role": "user", "content": nudge}]
             continue
         bad_json = 0
+        if (want_plan and asked_plan == 0 and i == 0 and step.get("action") not in ("finish",)
+                and not (step.get("action") == "write_file" and str(step.get("path", "")).upper().endswith("PLAN.MD"))
+                and BIG.search(original)):
+            asked_plan = 1
+            r.trace.log("code", "a big job: making a plan first")
+            messages += [{"role": "assistant", "content": json.dumps(step)[:2000]},
+                         {"role": "user", "content": (
+                             "This is a big job, so plan it first. write_file PLAN.md with: the goal; the files "
+                             "you'll write and what each does; the steps in order, each small enough to write, "
+                             "run and check on its own; how you'll test each part (pytest tests and quick runs); "
+                             "and what you'll plot to show the results. Then work through it step by step, "
+                             "ticking steps off in PLAN.md with edit_file ([ ] -> [x]) as each one works.")}]
+            continue
         messages.append({"role": "assistant", "content": json.dumps(step)[:20_000]})
         action = step["action"]
         r.trace.log("code", describe_action(step))
@@ -625,6 +702,29 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
                 messages.append({"role": "user", "content": why})
                 continue
             text = str(step.get("answer") or "")
+            left = steps - i - 1
+            code_made = [p for p in changed_code(ws, before) if not is_test(p)]
+            if want_tests and code_made and left > 3 and asked_tests < 2 and not tests_pass_after(ws, code_made):
+                asked_tests += 1
+                r.trace.log("code", "not finished: the code hasn't been tested yet")
+                messages.append({"role": "user", "content": (
+                    f"Before finishing, test the code you wrote ({', '.join(code_made[:6])}). Write tests in "
+                    "tests/test_<name>.py with pytest (plain asserts) that check the main behaviour: normal "
+                    "cases, edge cases, and anything the request depends on (e.g. the robot actually moves, the "
+                    "fitness improves, outputs have the right shape). `pip install pytest` if needed, run "
+                    "`pytest -q`, and fix the CODE (not the tests) until they pass. Then finish, saying what "
+                    "the tests check and that they pass." + reminder(original))})
+                continue
+            if (want_tests and code_made and left > 3 and asked_vis < 1 and not new_pictures(ws, before)
+                    and VISUAL.search(original + " " + " ".join(code_made) + " " + imports_of(ws, code_made))):
+                asked_vis += 1
+                r.trace.log("code", "not finished: no picture of the results yet")
+                messages.append({"role": "user", "content": (
+                    "The results would be clearer as a picture. Write a small script (e.g. visualise.py) that "
+                    "runs or loads the results and saves a plot that shows them (a trajectory, a fitness curve, "
+                    "predictions vs. truth...), with labelled axes and a title, as a .png. Run it, then finish "
+                    "and say what the picture shows.")})
+                continue
             if GIVE_UP.search(text) and steps - i > 2 and gave_up < 2:
                 gave_up += 1
                 r.trace.log("code", "not finished: the answer only says what to try next")

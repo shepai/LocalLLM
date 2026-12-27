@@ -1217,6 +1217,11 @@ class Researcher:
     _CODEY = re.compile(r"\b(python|code|script|scripts|program|\.py|venv|pip|plot|graph|chart|matplotlib|"
                         r"numpy|pandas|csv|notebook|function|stl)\b|\.py\b", re.I)
 
+    _BUILD = re.compile(r"\b(write|make|create|build|implement|code|program|develop|generate|add|fix|debug|"
+                        r"refactor|port|convert|optimi[sz]e|train|simulate|solve|evolve)\b", re.I)
+    _QUESTION = re.compile(r"^\s*(what|why|how does|how do|when|which|who|explain|describe|tell me about|"
+                           r"what's|whats|is it|are there|can you explain|compare)\b", re.I)
+
     def _wants_run(self, text: str) -> bool:
         """Should this message run code? Coding mode: when it asks to run, plot, install, test...
         Other modes: only when it's clearly about code as well."""
@@ -1226,6 +1231,8 @@ class Researcher:
         coding = self.mode is not None and self.mode.id == "code"
         if coding and self._has_project():
             return True          # a follow-up in a chat that already has code: keep working in its folder
+        if coding and self._BUILD.search(text) and not self._QUESTION.match(text):
+            return True          # writing code: write it where it can be run and tested
         if not self._RUN.search(text):
             return False
         return coding or bool(self._CODEY.search(text))
@@ -1248,7 +1255,9 @@ class Researcher:
         ws.cancel = self.cancel
         self.trace.log("code", f"working in {ws.root}")
         answer, out, problems, runs = run_task(self, original, ws, start, history)
-        answer = answer + last_output_md(runs) + commands_md(runs) + f"\n\nThe project folder on your PC: `{ws.root}`"
+        from .coder import tests_md
+        answer = (answer + tests_md(runs) + last_output_md(runs) + commands_md(runs)
+                  + f"\n\nThe project folder on your PC: `{ws.root}`")
         elapsed = time.monotonic() - start
         self.trace.log("done", f"{len(runs)} command(s), {len(out)} file(s) back, in {elapsed:.0f}s")
         return Result(original, answer, "code", [], 0, [], [], {}, self.trace, self.config.effort, elapsed, out,
