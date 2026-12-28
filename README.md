@@ -522,7 +522,11 @@ Opening the address itself (`http://localhost:8000/#key=...`) gives the same pag
 - `--tunnel` runs a free [Cloudflare quick tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/)
   (no account; install with `winget install --id Cloudflare.cloudflared` and open a new terminal).
   The https address works from anywhere, and it changes each time the tunnel starts. Anyone without
-  the key gets nothing.
+  the key gets nothing. Quick tunnels drop now and then, so SHEP checks every 30 seconds that
+  cloudflared is running and the public address answers; after three failed checks (or as soon as
+  cloudflared exits) it starts a new tunnel, prints the new address and connect link in the
+  terminal, and, if notifications are on, pushes it to your phone: tap the notification and the
+  page reconnects to the new address by itself.
 
 **Where written files go.** When SHEP writes files (tick **SHEP can write files**), each answer's
 files are saved on the PC in `~/.shep/user-content/<chat>/<id>/`, and an answer with more than one

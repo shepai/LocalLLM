@@ -19,8 +19,9 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 DEFAULT_SITE = "https://shepai.github.io"
 APP_PAGE = "shepapp.html"
@@ -161,6 +162,76 @@ class Tunnel:
                 self.proc.wait(5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+
+
+class TunnelKeeper:
+    """Keeps the public address working. Cloudflare's free quick tunnels drop now and then (cloudflared
+    exits, or the address stops answering while SHEP itself is fine). Every `every` seconds this checks
+    that cloudflared is running and that the public address answers /api/health; after `misses` failed
+    checks in a row it starts a new tunnel and calls on_new(new_url), which prints it and pushes it to
+    your phone so you can reconnect with a tap. The address changes when that happens."""
+
+    def __init__(self, tunnel: "Tunnel", on_new: Any, every: float = 30.0, misses: int = 3,
+                 settle: float = 90.0, probe: Any = None):
+        self.tunnel, self.on_new = tunnel, on_new
+        self.every, self.misses, self.settle = every, misses, settle
+        self.probe = probe or self._probe
+        self._stop = threading.Event()
+        self.restarts = 0
+
+    @staticmethod
+    def _probe(url: str) -> bool:
+        try:
+            req = urllib.request.Request(url.rstrip("/") + "/api/health", headers={"User-Agent": "SHEP tunnel check"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.status == 200
+        except Exception:
+            return False
+
+    def start(self) -> "TunnelKeeper":
+        threading.Thread(target=self._run, daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def check_once(self, since_start: float) -> bool:
+        """One check: True if the tunnel looks fine (or is too new to judge)."""
+        proc = self.tunnel.proc
+        if proc is not None and proc.poll() is not None:
+            return False                                  # cloudflared has exited
+        if since_start < self.settle or not self.tunnel.url:
+            return True                                   # a new address can take a minute to work
+        return bool(self.probe(self.tunnel.url))
+
+    def restart(self) -> Optional[str]:
+        old = self.tunnel.url
+        self.tunnel.stop()
+        fresh = Tunnel(self.tunnel.port, self.tunnel.exe, self.tunnel.timeout)
+        try:
+            url = fresh.start()
+        except TunnelError:
+            return None
+        self.tunnel = fresh
+        self.restarts += 1
+        if url != old:
+            try:
+                self.on_new(url)
+            except Exception:
+                pass
+        return url
+
+    def _run(self) -> None:
+        started, failed = time.monotonic(), 0
+        while not self._stop.wait(self.every):
+            if self.check_once(time.monotonic() - started):
+                failed = 0
+                continue
+            failed += 1
+            dead = self.tunnel.proc is not None and self.tunnel.proc.poll() is not None
+            if dead or failed >= self.misses:
+                if self.restart():
+                    started, failed = time.monotonic(), 0
 
 
 def site_page(logo: str = "assets/eyeT.png", help_page: str = "shepllm.html",

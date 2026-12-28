@@ -628,7 +628,8 @@ def serve(assistant: Assistant, host: str = "127.0.0.1", port: int = 8000,
           new_key: bool = False, max_upload_mb: int = UPLOAD_MB, keep_days: Optional[int] = None) -> None:
     """Run the server. With a site (https://shepai.github.io by default from the CLI), pages there may
     use it from your browser, and an access key is made (and kept in ~/.shep/server_key) if none is given."""
-    from .share import Tunnel, TunnelError, banner, lan_ip, load_key, site_origin
+    from .share import (Tunnel, TunnelError, TunnelKeeper, address, banner, connect_link, lan_ip, load_key,
+                        site_origin)
 
     store = store or ChatStore()
     allowed = [site_origin(o) for o in ([site] if site else []) + list(origins)]
@@ -670,6 +671,19 @@ def serve(assistant: Assistant, host: str = "127.0.0.1", port: int = 8000,
             tun = None
     print(banner(name, local, token, site, lan=lan, public=public, lan_hint=not network,
                  tunnel_hint=not tunnel), file=sys.stderr)
+    keeper = None
+    if tun:
+        def new_address(url: str) -> None:
+            addr = address(url, token)
+            link = connect_link(site, addr) if site else addr
+            print(f"\n  the tunnel dropped, so it was restarted. NEW address:\n    {addr}\n  connect link: {link}",
+                  file=sys.stderr)
+            pusher = httpd.pusher
+            if pusher.available and pusher.subscriptions():
+                pusher.send_later({"kind": "address", "title": f"{name} has a new address",
+                                   "body": "The tunnel restarted. Tap to reconnect.", "connect": addr},
+                                  log=lambda m: print(f"  {m}", file=sys.stderr))
+        keeper = TunnelKeeper(tun, new_address).start()
     print(f"\n  chats and settings are saved in {httpd.store.home}", file=sys.stderr)
     print(f"  files SHEP writes are kept {httpd.store.content.days} days in {httpd.store.content.root} "
           f"(list: index.csv)", file=sys.stderr)
@@ -679,5 +693,8 @@ def serve(assistant: Assistant, host: str = "127.0.0.1", port: int = 8000,
         pass
     finally:
         httpd.server_close()
-        if tun:
+        if keeper:
+            keeper.stop()
+            keeper.tunnel.stop()
+        elif tun:
             tun.stop()
