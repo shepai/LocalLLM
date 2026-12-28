@@ -249,6 +249,19 @@ file is in the download zip.
   repo's files. A command that has failed twice is refused until a file changes, and a timeout comes
   with the reason (e.g. "example.py uses mujoco.viewer"). Long jobs such as training can ask for a
   longer limit than the usual 3 minutes (up to 30).
+- **Working until it's done:** a coding job starts by turning your request into a checklist of end
+  goals (e.g. "the package installs with pip", "the OpenG1 model loads in a generated terrain",
+  "render.png shows the robot on the terrain", "tests pass"). SHEP works in rounds; after each one
+  it checks the goals itself, from the files, a fresh `pytest` run it does on its own, the last
+  program output and what the newest pictures show, and failing tests always count as not done.
+  Any goal not met starts another round, with a fresh conversation that begins from the folder, the
+  goal status (what's missing and what to try next) and the model's own `NOTES.md`, so long jobs
+  don't lose the thread. If rounds stop making progress it's told to change approach (a tiny
+  script that reproduces the problem, the docs, or a simpler rewrite). It only comes back when every
+  goal is met or the time is up: low 10 minutes (one round), medium 45 minutes, high 3 hours, extra
+  8 hours (`SHEP_CODE_MINUTES` changes it). The answer ends with the goals ticked off. Stop ends a
+  job any time; the phone notification tells you when it's done. While a long job runs, other
+  questions wait in the queue.
 - **Testing and pictures:** in coding mode, anything that writes code (not just "run this") works in
   the project folder, so it can be run and tested. Before it may finish, code it wrote has to have
   passing tests: SHEP asks for pytest tests of the main behaviour and edge cases (in `tests/`), runs
@@ -256,8 +269,7 @@ file is in the download zip.
   passed"). When the results are numbers (a simulation, training, an optimiser, data) it's also
   asked for a plot of them. Low effort skips both.
 - **Big projects:** on high and extra effort a bigger job starts with a `PLAN.md` (files, steps, how
-  each part is tested, what gets plotted) that SHEP ticks off as it goes. Steps per message: low 12,
-  medium 30, high 60, extra 100, so a big project can run for a good while; Stop ends it any time.
+  each part is tested, what gets plotted) that SHEP ticks off as it goes.
 - **Debugging:** a failed run comes back with the full traceback, the lines of your file it points at,
   and the actual error line in the summary (e.g. "ValueError: XML Error: Schema violation:
   unrecognized attribute 'type' / Element 'actuator', line 19"). If the same error happens twice,
@@ -312,6 +324,14 @@ loads. The size that worked is remembered for that model in `~/.shep/ctx_limits.
 question starts there; delete the file to let SHEP try bigger again (after a driver update, say).
 `--ctx` still sets the size you want; crashes step it down just the same. The coding loop fits its
 conversation to whatever size the model really gets.
+
+## When a model gets stuck repeating itself
+
+Small models sometimes fall into a loop, writing the same tokens over and over; Ollama then aborts
+the reply with "token repeat limit reached". SHEP retries that call with a repeat penalty (1.15,
+then 1.3) and a little more randomness, which breaks the loop, and the progress steps say so. In a
+coding job, a call that still fails is thrown away and the model is asked for a shorter reply
+(files in smaller pieces), so one bad reply never ends the job.
 
 ## Stopping early
 

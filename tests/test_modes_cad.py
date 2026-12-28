@@ -77,7 +77,7 @@ def test_mode_prompt_reaches_writer():
     llm = FakeLLM(mode="direct")
     a = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher())
     a.ask("write a function", mode="code")
-    assert "coding mode" in llm.messages[-1][0]["content"]
+    assert any("coding mode" in m[0]["content"] for m in llm.messages)
 
 
 # --- papers ----------------------------------------------------------------------------

@@ -7,11 +7,14 @@ chat, STLs in the 3D viewer, and everything is in the download zip.
 from __future__ import annotations
 
 import json
+import os
+import time
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from .files import OutputFile
+from .llm import LLMError, RepetitionError
 from .runner import RunResult, Workspace, trim
 from .text import parse_json
 
@@ -626,23 +629,14 @@ RUN_WORDS = re.compile(r"\b(re-?run|run|execute|again|retry|redo|plot|graph|char
                        r"output|result|results|generate|make|build|train|simulate|benchmark)\b", re.I)
 
 
-def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
-             history: Optional[List[Dict[str, str]]] = None) -> Tuple[str, List[OutputFile], List[str], List[RunResult]]:
-    """Returns (answer, output files, problems, commands run)."""
+def _round(r: "Researcher", original: str, ws: Workspace, history: Optional[List[Dict[str, str]]],
+           before: Dict[str, Tuple[int, float]], put: List[str], problems: List[str], st: Dict[str, Any],
+           steps: int, deadline: float, status: str, last_round: bool) -> Tuple[str, str]:
+    """One round of work: a fresh conversation that starts from the folder as it is now, the goals'
+    status and the notes so far. Returns (answer, how it ended: "finished" | "steps" | "time" | "stuck")."""
     c = r.config
-    problems: List[str] = []
-    # attached files go into the folder, so scripts can open them
-    put = []
-    for f in r.files:
-        try:
-            if f.data is not None:
-                ws.put(f.path, f.data)
-            else:
-                ws.write(f.path, f.text)
-            put.append(f.path)
-        except (ValueError, OSError) as e:
-            problems.append(f"Couldn't copy {f.path} into the project folder: {e}")
-    before = ws.files()          # after copying attachments in: only what the work makes or changes comes back
+    downloaded: List[str] = st["downloaded"]
+    looked_up: set = st["looked_up"]
     system = SYSTEM.format(voice=r.persona.voice(), today=r._today(), mode_prompt=r._mode_prompt())
     # Everything the model sees, plus what it writes back, has to fit in its context (num_ctx tokens).
     # If it doesn't, Ollama silently drops the START of the conversation: the instructions and the task.
@@ -659,18 +653,17 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             + f"Files in the project folder now:\n{listing}\n\n"
             + (f"Their current contents:\n{code}\n\n" if code else "")
             + (f"Just attached (now in the folder): {', '.join(put)}\n\n" if put else "")
+            + (f"{status}\n\n" if status else "")
             + f"THE USER'S NEW REQUEST, which is what to do now:\n{original}\n\n"
             "If it asks for a change, make it and run the code. If it's a question, investigate (read the code, "
             "print the numbers) and answer it with evidence. Base your answer only on the output of the runs you "
             "do now.")
     messages: List[Dict[str, Any]] = [{"role": "system", "content": system}, {"role": "user", "content": task}]
     model = c.model_for("writer")
-    steps = STEPS.get(c.effort, 18)
     answer = ""
+    ended = "steps"
     failed: Dict[str, Tuple[str, int]] = {}     # command -> (files when it last failed, failures in a row)
-    downloaded: List[str] = []                  # folders/files fetched this message (not "files written")
-    errors: List[str] = []                      # the key error of each failed run, newest last
-    looked_up: set = set()                      # errors already looked up on the web
+    errors: List[str] = st["errors"]            # the key error of each failed run, newest last
     gave_up = 0
     opts = r._llm_options()
     if opts:
@@ -685,11 +678,34 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
     changed_since_check = True      # code changed since the last check (a re-check is worth it)
     max_checks = {"low": 0, "medium": 1, "high": 2}.get(c.effort, 3)
     want_tests = c.effort != "low"
-    want_plan = c.effort in ("high", "extra")
+    want_plan = c.effort in ("high", "extra") and not st["planned"]
     asked_tests = asked_vis = asked_plan = 0
     for i in range(steps):
-        resp = r.llm.chat(model, _clip_history(messages, budget), temperature=0.2, schema=ACTION_SCHEMA,
-                          think=False, **opts)
+        if time.monotonic() > deadline:
+            ended = "time"
+            r.trace.log("code", "time's up for this job")
+            break
+        try:
+            resp = r.llm.chat(model, _clip_history(messages, budget), temperature=0.3, schema=ACTION_SCHEMA,
+                              think=False, **opts)
+        except LLMError as e:
+            # one bad model call (stuck repeating itself, a crash that didn't recover) mustn't end the job
+            st["llm_errors"] = st.get("llm_errors", 0) + 1
+            r.trace.log("code", f"the model call failed ({str(e).splitlines()[0][:120]}): carrying on")
+            if st["llm_errors"] >= 8:
+                raise
+            if isinstance(e, RepetitionError) or "repeat" in str(e).lower():
+                messages.append({"role": "user", "content": (
+                    "Your last reply got stuck repeating the same text, so it was thrown away. Reply again with "
+                    "one short JSON action. If you were writing a file, write a smaller piece (write_file the "
+                    "first part, append_file the rest), and don't repeat lines.")})
+            else:
+                time.sleep(5)
+            bad_json += 1
+            if bad_json >= 4:
+                ended = "stuck"
+                break
+            continue
         text = re.sub(r"<think>.*?</think>", "", resp.content or "", flags=re.S).strip()
         step = parse_json(text)
         if not isinstance(step, dict) or step.get("action") not in ACTIONS:
@@ -728,7 +744,8 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
             r.trace.log("code", "the model's reply was cut off at the length limit" if cut else
                         "the model's reply wasn't a valid action: asking again")
             if bad_json >= 4:
-                problems.append("The model stopped giving valid actions.")
+                ended = "stuck"                          # a fresh round with a clean conversation usually fixes it
+                r.trace.log("code", "the model keeps giving broken replies: starting a fresh round")
                 break
             nudge = (f"Your reply was cut off at the length limit (about {reply_tokens * 3:,} characters), so the "
                      "JSON was incomplete and nothing happened. Don't send a big file in one reply: change only "
@@ -742,6 +759,7 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
                 and not (step.get("action") == "write_file" and str(step.get("path", "")).upper().endswith("PLAN.MD"))
                 and BIG.search(original)):
             asked_plan = 1
+            st["planned"] = True
             r.trace.log("code", "a big job: making a plan first")
             messages += [{"role": "assistant", "content": json.dumps(step)[:2000]},
                          {"role": "user", "content": (
@@ -808,6 +826,7 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
                 messages.append({"role": "user", "content": check_prompt(r, ws, before, original)})
                 continue
             answer = str(step.get("answer") or "").strip()
+            ended = "finished"
             break
         if action == "write_file":
             path = str(step.get("path") or "")
@@ -941,24 +960,208 @@ def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
                     result += (f"\n\nThat's {count} failures of `{key}` in a row. It won't be run again until a "
                                "file changes." + reminder(original))
         left = steps - i - 1
-        note = f"\n\n({left} step{'s' if left != 1 else ''} left.)" if left <= 3 else ""
+        note = ""
+        if left == 3:
+            note = ("\n\n(3 steps left in this round. The job carries on in a new round afterwards, so don't wrap "
+                    "up: keep working, and put anything worth remembering in NOTES.md.)" if not last_round else
+                    "\n\n(3 steps left in the whole job: make sure the most important parts work.)")
         if i and i % 6 == 0:
             note += reminder(original)              # long runs: keep the request in view
         messages.append({"role": "user", "content": "Result:\n" + trim(result, min(8000, budget // 4)) + note})
-    if not answer:
-        r.trace.log("code", "out of steps: writing up where it got to")
-        messages.append({"role": "user", "content": "Stop here: no steps are left. Reply with the finish action: say "
-                                                    "what you did, what works (with the real numbers), and what's "
-                                                    "left. Don't promise to do more later."})
+    if not answer and last_round:
+        r.trace.log("code", "out of time: writing up where it got to")
+        messages.append({"role": "user", "content": "Stop here: the time for this job is up. Reply with the finish "
+                                                    "action: say what you did, what works (with the real numbers), "
+                                                    "and what's left. Don't promise to do more later."})
         resp = r.llm.chat(model, _clip_history(messages, budget), temperature=0.2, schema=ACTION_SCHEMA,
                           think=False, **opts)
         got = parse_json(resp.content or "")
         answer = str(got.get("answer") or "").strip() if isinstance(got, dict) else ""
-        answer = answer or "I ran out of steps before finishing. The files so far are attached."
-    out = collect(ws, before, problems, downloaded)
+    return answer, ended
+
+
+# minutes a coding job may run, by effort (SHEP_CODE_MINUTES overrides); rounds of steps until then
+MINUTES = {"low": 10, "medium": 45, "high": 180, "extra": 480}
+ROUND_STEPS = {"low": 12, "medium": 30, "high": 40, "extra": 50}
+
+
+def job_minutes(effort: str) -> float:
+    try:
+        return float(os.environ.get("SHEP_CODE_MINUTES") or MINUTES.get(effort, 45))
+    except ValueError:
+        return float(MINUTES.get(effort, 45))
+
+
+GOALS_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {"goals": {"type": "array", "items": {"type": "string"}}},
+    "required": ["goals"],
+}
+VERDICT_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {"goals": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"goal": {"type": "string"}, "met": {"type": "boolean"}, "evidence": {"type": "string"},
+                       "next": {"type": "string"}},
+        "required": ["goal", "met", "evidence"]}}},
+    "required": ["goals"],
+}
+
+
+def make_goals(r: "Researcher", original: str) -> List[str]:
+    """The request as a checklist of end goals that can be checked from files and program output."""
+    try:
+        data = r._ask_json(
+            "goals", r.config.model_for("writer"),
+            "Turn a coding request into its END GOALS: a short checklist (2-8 items) of concrete results that "
+            "can be checked from the project's files and program output. Include every deliverable the "
+            "request names (a package that installs, a downloaded repo used, a render or plot saved, tests "
+            "passing...). Each goal one sentence, starting with what must exist or work. No steps, no extras.",
+            f"Request: {original}", GOALS_SCHEMA, max_tokens=600)
+    except Exception:
+        data = {}
+    goals = [str(g).strip() for g in (data.get("goals") or []) if str(g).strip()][:8]
+    return goals or [f"The request is done and shown to work: {original[:300]}"]
+
+
+def evidence(r: "Researcher", ws: Workspace, before: Dict[str, Tuple[int, float]]) -> str:
+    """What SHEP can see for itself: the files, the test results (it runs the tests), the last program
+    output, and what the newest pictures show."""
+    parts = [f"Files in the project folder:\n{ws.listing(60)}"]
+    if any(is_test(p) for p in ws.files()):
+        res = ws.run("pytest -q", timeout=600)
+        parts.append(f"I ran the tests just now (`pytest -q`): {'PASSED' if res.ok else 'FAILED'}\n"
+                     + trim(res.output, 2500))
+    last = next((x for x in reversed(ws.log) if not x.refused and x.command.split()[:1] in
+                 (["python"], ["py"], ["python3"]) ), None)
+    if last:
+        parts.append(f"The last program run (`{last.command}`, {'ok' if last.ok else 'failed'}):\n"
+                     + trim(last.output, 2000))
+    pics = look_at_plot(r, ws, before)
+    if pics:
+        parts.append(pics)
+    return "\n\n".join(parts)
+
+
+def check_goals(r: "Researcher", ws: Workspace, goals: List[str], before: Dict[str, Tuple[int, float]],
+                original: str) -> Tuple[List[Dict[str, Any]], str]:
+    """Which goals are met, judged strictly from the evidence. Failing tests mean not done."""
+    ev = evidence(r, ws, before)
+    tests_failed = "(`pytest -q`): FAILED" in ev
+    try:
+        data = r._ask_json(
+            "goals", r.config.model_for("writer"),
+            "You check a coding job against its goals, strictly, using ONLY the evidence given. A goal is met "
+            "only if the evidence shows it (a file that exists, output that proves it works, a picture that "
+            "shows it). Claims in code comments or plans don't count. If you can't tell, it's not met. For "
+            "each unmet goal, say in `next` the single most useful thing to do next.",
+            f"Request: {original}\n\nGoals:\n" + "\n".join(f"- {g}" for g in goals) + f"\n\nEvidence:\n{ev}",
+            VERDICT_SCHEMA, max_tokens=1500)
+    except Exception:
+        data = {}
+    if not data.get("goals"):
+        return [], ev                     # the check itself didn't work: the caller decides
+    verdicts = []
+    got = {str(v.get("goal", "")).strip(): v for v in (data.get("goals") or []) if isinstance(v, dict)}
+    for k, g in enumerate(goals):
+        v = got.get(g) or ((data.get("goals") or [None] * len(goals))[k] if k < len(data.get("goals") or []) else None)
+        v = v if isinstance(v, dict) else {"met": False, "evidence": "not checked", "next": ""}
+        met = bool(v.get("met"))
+        if tests_failed and re.search(r"\btest", g, re.I):
+            met = False
+        verdicts.append({"goal": g, "met": met, "evidence": str(v.get("evidence", ""))[:300],
+                         "next": str(v.get("next", "") or "")[:300]})
+    if tests_failed and all(v["met"] for v in verdicts):
+        verdicts.append({"goal": "All tests pass", "met": False, "evidence": "pytest -q failed", "next":
+                         "Read the test failures and fix the code until pytest passes."})
+    return verdicts, ev
+
+
+def status_text(verdicts: List[Dict[str, Any]], notes: str, round_no: int, stuck: int, errors: List[str]) -> str:
+    lines = [f"WHERE THE JOB STANDS (round {round_no}; SHEP checked this itself):"]
+    for v in verdicts:
+        lines.append(f"[{'x' if v['met'] else ' '}] {v['goal']}" + ("" if v["met"] else
+                     f"\n    not yet: {v['evidence']}" + (f"\n    next: {v['next']}" if v.get("next") else "")))
+    lines.append("Work on the goals that aren't met. Don't redo the ones that are.")
+    if stuck >= 2:
+        lines.append(f"You've made no progress for {stuck} rounds" + (f" (still: {errors[-1]})" if errors else "") +
+                     ". Change approach now: write a tiny standalone script that reproduces the problem and test "
+                     "ideas on it; search_web the exact error and read the docs; or rewrite the failing part "
+                     "from scratch in a simpler way. Don't repeat what didn't work.")
+    if notes:
+        lines.append(f"Your notes so far (NOTES.md):\n{trim(notes, 2500)}")
+    return "\n".join(lines)
+
+
+def run_task(r: "Researcher", original: str, ws: Workspace, start: float,
+             history: Optional[List[Dict[str, str]]] = None) -> Tuple[str, List[OutputFile], List[str], List[RunResult]]:
+    """Work on a coding request until its end goals are met (checked by SHEP from files, test runs and
+    pictures), or the effort's time is up. Work happens in rounds; each round starts a fresh
+    conversation from the folder, the goals' status and the notes, so long jobs don't lose the thread.
+    Returns (answer, output files, problems, commands run)."""
+    c = r.config
+    problems: List[str] = []
+    put = []
+    for f in r.files:                     # attached files go into the folder, so scripts can open them
+        try:
+            if f.data is not None:
+                ws.put(f.path, f.data)
+            else:
+                ws.write(f.path, f.text)
+            put.append(f.path)
+        except (ValueError, OSError) as e:
+            problems.append(f"Couldn't copy {f.path} into the project folder: {e}")
+    before = ws.files()          # after copying attachments in: only what the work makes or changes comes back
+    deadline = start + job_minutes(c.effort) * 60
+    st: Dict[str, Any] = {"downloaded": [], "looked_up": set(), "errors": [], "planned": False}
+    multi = c.effort != "low"
+    goals = make_goals(r, original) if multi else []
+    if goals:
+        r.trace.log("code", "goals: " + " | ".join(goals))
+    verdicts: List[Dict[str, Any]] = []
+    status, answer = "", ""
+    round_no, stuck, best = 0, 0, -1
+    steps = ROUND_STEPS.get(c.effort, 30)
+    while round_no < 60:
+        round_no += 1
+        last_round = not multi or deadline - time.monotonic() < 5 * 60
+        if round_no > 1:
+            r.trace.log("code", f"round {round_no}: " + ", ".join(v["goal"][:50] for v in verdicts if not v["met"])[:200])
+        answer, ended = _round(r, original, ws, history, before, put, problems, st, steps, deadline, status,
+                               last_round)
+        if not multi:
+            break
+        checked, _ = check_goals(r, ws, goals, before, original)
+        if not checked:
+            r.trace.log("code", "couldn't check the goals this time")
+            if ended == "finished" or round_no >= 3:
+                break                      # no verdict to go on: trust a finished round rather than loop
+            continue
+        verdicts = checked
+        met = sum(v["met"] for v in verdicts)
+        r.trace.log("code", f"goals met: {met} of {len(verdicts)}")
+        if met == len(verdicts):
+            break
+        if time.monotonic() > deadline - 60:
+            problems.append(f"Time ran out ({job_minutes(c.effort):.0f} minutes for {c.effort} effort) with "
+                            f"{len(verdicts) - met} goal(s) still open.")
+            break
+        stuck = 0 if met > best else stuck + 1
+        best = max(best, met)
+        try:
+            notes = ws.read("NOTES.md") if (ws.root / "NOTES.md").exists() else ""
+        except ValueError:
+            notes = ""
+        status = status_text(verdicts, notes, round_no + 1, stuck, st["errors"])
+        history = None                     # later rounds work from the folder and the status, not the chat
+    if verdicts:
+        answer = (answer or "Here's where the job got to.") + "\n\n**Goals**\n" + "\n".join(
+            f"- {'✅' if v['met'] else '❌'} {v['goal']}" + ("" if v["met"] else f": {v['evidence']}") for v in verdicts)
+    answer = answer or "The time for this job ran out before I could finish. The files so far are attached."
+    out = collect(ws, before, problems, st["downloaded"])
     if WANTS_IMAGE.search(original) and not any(f.path.lower().endswith((".png", ".jpg", ".jpeg")) for f in out):
         # "show me the plot": nothing new was drawn, so show the latest pictures already in the folder
-        pics = sorted(((p, st) for p, st in ws.files().items() if p.lower().endswith((".png", ".jpg", ".jpeg"))),
+        pics = sorted(((p, s2) for p, s2 in ws.files().items() if p.lower().endswith((".png", ".jpg", ".jpeg"))),
                       key=lambda kv: -kv[1][1])[:3]
         out = [OutputFile(p, data=(ws.root / p).read_bytes()) for p, _ in pics] + out
     return answer, out, problems, list(ws.log)

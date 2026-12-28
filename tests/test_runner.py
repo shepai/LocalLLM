@@ -734,3 +734,65 @@ def test_a_cut_off_file_is_kept_and_continued(tmp_path):
     full = json.dumps({"action": "write_file", "path": "a.py", "content": "line one\nline two\nline three"})
     assert salvage_file(full[:-5]) == ("write_file", "a.py", "line one\nline two\n")   # only whole lines
     assert salvage_file('{"action": "run", "command": "python x.py"') is None
+
+
+GOOD = "def area(w, h):\n    return w * h\n\nif __name__ == '__main__':\n    print('area', area(3, 4))\n"
+BAD = GOOD.replace("w * h", "w + h")
+AREA_TEST = "from rect import area\n\ndef test_area():\n    assert area(3, 4) == 12\n"
+
+
+class GoalLLM(CoderLLM):
+    """Round 1: writes buggy code and 'finishes'. SHEP's goal check says no. Round 2: fixes it."""
+
+    def __init__(self):
+        super().__init__()
+        self.round_starts = []
+        self.judged = 0
+
+    def chat(self, model, messages, *, temperature=0.7, schema=None, think=None, **kw):
+        system = messages[0]["content"]
+        if "Turn a coding request into its END GOALS" in system:
+            return ChatResponse(json.dumps({"goals": ["rect.py computes rectangle areas correctly",
+                                                      "Tests pass"]}))
+        if "You check a coding job against its goals" in system:
+            self.judged += 1
+            ok = "PASSED" in messages[-1]["content"]
+            return ChatResponse(json.dumps({"goals": [
+                {"goal": "rect.py computes rectangle areas correctly", "met": ok,
+                 "evidence": "tests pass" if ok else "area(3, 4) gives 7", "next": "use w * h"},
+                {"goal": "Tests pass", "met": ok, "evidence": "pytest output", "next": "fix area"}]}))
+        if "Reply with ONE JSON object per turn" not in system:
+            return super().chat(model, messages, temperature=temperature, schema=schema, think=think)
+        last = messages[-1]["content"]
+        self.steps.append(last)
+        if len(messages) == 2:
+            self.round_starts.append(last)
+        fixed = "WHERE THE JOB STANDS" in messages[1]["content"]
+        acts = [m for m in messages if m["role"] == "assistant"]
+        plan = [{"action": "write_file", "path": "rect.py", "content": GOOD if fixed else BAD},
+                {"action": "write_file", "path": "tests/test_rect.py", "content": AREA_TEST},
+                {"action": "run", "command": "pytest -q"}]
+        if len(acts) < len(plan):
+            return ChatResponse(json.dumps(plan[len(acts)]))
+        return ChatResponse(json.dumps({"action": "finish", "answer": "Done." if fixed else "All done, works!"}))
+
+
+def test_the_job_keeps_going_until_the_goals_are_met(tmp_path):
+    llm = GoalLLM()
+    res = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "write rect.py with an area function, with tests", mode="code", effort="medium", workspace=tmp_path / "ws")
+    assert len(llm.round_starts) >= 2                               # a second round was started
+    second = llm.round_starts[1]
+    assert "WHERE THE JOB STANDS (round 2" in second and "[ ] rect.py computes rectangle areas correctly" in second
+    assert "area(3, 4) gives 7" in second
+    assert (tmp_path / "ws" / "rect.py").read_text() == GOOD
+    assert "✅ rect.py computes rectangle areas correctly" in res.answer and "✅ Tests pass" in res.answer
+
+
+def test_time_runs_out_with_the_open_goals_listed(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHEP_CODE_MINUTES", "0.01")
+    llm = GoalLLM()
+    res = Assistant(Config(), llm=llm, search=FakeSearch(), fetcher=FakeFetcher()).ask(
+        "write rect.py with an area function, with tests", mode="code", effort="medium", workspace=tmp_path / "ws")
+    assert len(llm.round_starts) <= 1
+    assert "Goals" in res.answer

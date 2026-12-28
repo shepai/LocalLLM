@@ -14,6 +14,13 @@ class LLMError(RuntimeError):
     pass
 
 
+REPEAT = ("token repeat limit", "repeat limit reached", "repetition detected", "repeated tokens")
+
+
+class RepetitionError(LLMError):
+    """The model got stuck repeating itself, even after retries with a repeat penalty."""
+
+
 @dataclass
 class ChatResponse:
     content: str
@@ -175,19 +182,37 @@ class OllamaClient:
             except Exception:
                 pass
         self._last = model
-        try:
-            data = self._send_once_more_if_crashed(send, payload, on_token)
-        except LLMError as e:
-            # Non-thinking models reject the flag: remember that and retry without it.
-            if "think" in payload and "think" in str(e).lower():
-                self._no_think.add(model)
-                payload.pop("think")
-                data = self._send_once_more_if_crashed(send, payload, on_token)
-            else:
-                raise
+        data = self._send_with_retries(send, payload, on_token, model)
         msg = data.get("message", {})
         return ChatResponse(content=msg.get("content", ""), thinking=msg.get("thinking", "") or "",
                             done_reason=str(data.get("done_reason") or ""))
+
+    def _send_with_retries(self, send: Any, payload: Dict[str, Any], on_token: Any, model: str) -> Dict[str, Any]:
+        """Send, handling what Ollama can throw back: a model that rejects the think flag (retry without
+        it), and a reply stuck repeating itself, which Ollama aborts ("token repeat limit reached"):
+        retry with a repeat penalty and more randomness, which breaks the loop."""
+        tries = 0
+        while True:
+            try:
+                return self._send_once_more_if_crashed(send, payload, on_token)
+            except LLMError as e:
+                msg = str(e).lower()
+                if "think" in payload and "think" in msg:
+                    self._no_think.add(model)
+                    payload.pop("think")
+                    continue
+                if any(s in msg for s in REPEAT) and tries < 2:
+                    tries += 1
+                    opts = payload["options"]
+                    opts["repeat_penalty"] = (1.15, 1.3)[tries - 1]
+                    opts["repeat_last_n"] = 256
+                    opts["temperature"] = max(float(opts.get("temperature") or 0), (0.6, 0.9)[tries - 1])
+                    self._note(f"{model} got stuck repeating itself: trying again with a repeat penalty "
+                               f"({opts['repeat_penalty']}) and temperature {opts['temperature']}")
+                    continue
+                if any(s in msg for s in REPEAT):
+                    raise RepetitionError(f"{e}\n\n{model} kept repeating itself, even with a repeat penalty.") from e
+                raise
 
     CRASH = ("process has terminated", "CUDA error", "unexpectedly stopped", "out of memory", "cudaMalloc",
              "failed to allocate", "exit status 0xc0000409")
